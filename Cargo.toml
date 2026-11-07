@@ -13,7 +13,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/aoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoa/adequate-trailgen"
+repository = "https://github.com/forever-and-ever/adequate-trailgen"
 rust-version = "1.98.1"
 
 [workspace.dependencies]
