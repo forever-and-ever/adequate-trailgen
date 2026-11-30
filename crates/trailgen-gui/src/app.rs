@@ -1,16 +1,17 @@
 use crate::{
-    annotation,
-    basemap::Source as BasemapSource,
     chrome,
     civic_area::{self, AddOutcome, CivicAreas, CivicKey, CivicRowState},
     commands::{self, Context as CommandContext, Edict},
     configuration::{BASE_PACE_SETTING, BasePace, Configuration},
     export::{ExportEvent, ExportForge, ExportJob, suggested_filename},
+    forge,
     gallery::{self, TrailSort},
     lexicon::{ExplainedText, Glosses},
     library::{Library, SavedTrail, SearchRecipe, TrailId, Trailhead, validate_trail_name},
     live_area::{self, RegionDraft, RegionDraftEvent, RegionHandles, ResizeEvent},
-    map::{self, Atlas, SELECTED_TRAIL_COLOR, Viewport},
+    map::{self, Atlas, ENVELOPE, SELECTED_TRAIL_COLOR},
+    map_source,
+    parking::ParkingAtlas,
     portfolio::{self, CandidatePortfolio, CandidateWarmth},
     profile::ElevationProfile,
     project::{Project, SearchEvent, SearchForge, SearchHandle, SearchRequest},
@@ -18,10 +19,10 @@ use crate::{
     relief::Relief,
     search_boundary::{self, BoundaryDraft, BoundaryEvent},
     session_state::{ManualDraft, SessionState},
+    sheet::TrailSheet,
     trail_data::{
         Event as TrailDataEvent, Mutation as TrailDataMutation, TrailData, progress_status,
     },
-    vector_field::{ParkingAtlas, VectorField},
 };
 use anyhow::{Context as _, Result};
 use brass_poolrooms::water::{Domain, Frame as WaterFrame, Surface, Wetness};
@@ -36,6 +37,12 @@ use eternalist_apps::{
     responsiveness::{Drain, DrainBudget, SupersedingSender, superseding_channel},
     settings::SettingsSheet,
 };
+use eternalist_cartography::{
+    AnnotationComposition, Basemap, Camera, CartographicClock, CartographicPlan, Frame, ScaleBar,
+    ScaleStyle, Supply,
+};
+#[cfg(test)]
+use eternalist_cartography::{World, Zoom};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
@@ -100,17 +107,19 @@ pub struct TrailApp {
     delete_confirmation: Option<TrailId>,
     sort: TrailSort,
     trail_coloring: map::TrailColoring,
-    viewport: Viewport,
+    viewport: Camera,
     map_probe: Option<Coord>,
-    cartography: map::CartographicClock,
-    scale_bar: map::ScaleBar,
+    cartography: CartographicClock,
+    scale_bar: ScaleBar,
     focus_frame: FocusFrame,
     fit: Fit,
     serial: u64,
     forge_phase: ForgePhase,
     trailhead_posture: TrailheadPosture,
     trailhead_drag: Option<TrailheadDrag>,
-    vector: Option<VectorField>,
+    vector: Option<Basemap>,
+    parking: ParkingAtlas,
+    parking_revision: u64,
     relief: Relief,
     regions: Vec<SurveyRegion>,
     region_names: BTreeMap<String, String>,
@@ -300,7 +309,7 @@ impl WorkbenchView {
 
 struct EditorReturn {
     focus: Option<Focus>,
-    viewport: Viewport,
+    viewport: Camera,
 }
 
 #[derive(Clone, PartialEq)]
@@ -709,19 +718,19 @@ enum EditorNameAction {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct FocusFrame {
-    return_to: Option<Viewport>,
+    return_to: Option<Camera>,
 }
 
 impl FocusFrame {
-    fn push(&mut self, viewport: Viewport) {
+    fn push(&mut self, viewport: Camera) {
         let _ = self.return_to.get_or_insert(viewport);
     }
 
-    const fn pop(&mut self) -> Option<Viewport> {
+    const fn pop(&mut self) -> Option<Camera> {
         self.return_to.take()
     }
 
-    fn base(self, viewport: Viewport) -> Viewport {
+    fn base(self, viewport: Camera) -> Camera {
         self.return_to.unwrap_or(viewport)
     }
 }
@@ -910,14 +919,19 @@ impl ProjectionForge {
 struct CorpusArmament {
     sinew: Sinew,
     parking: ParkingAtlas,
-    source: BasemapSource,
+    source: Supply,
     regions: Vec<SurveyRegion>,
     region_names: BTreeMap<String, String>,
     legacy_routes: Vec<SavedTrail>,
 }
 
 impl CorpusForge {
-    fn spawn(ctx: &egui::Context, root: PathBuf, read_legacy_routes: bool) -> Result<Self> {
+    fn spawn(
+        ctx: &egui::Context,
+        root: PathBuf,
+        read_legacy_routes: bool,
+        offline: bool,
+    ) -> Result<Self> {
         let (event_tx, event) = bounded(1);
         let worker_ctx = ctx.clone();
         let wake = NativeWake::from_context(ctx);
@@ -985,7 +999,7 @@ impl CorpusForge {
                         .collect::<Vec<_>>();
                     let source = product_phase!(
                         "corpus.basemap_source",
-                        BasemapSource::project(&root, &graph, &bounds)?
+                        map_source::project(&root, &graph, &bounds, offline)?
                     );
                     Ok(CorpusArmament {
                         sinew: Sinew {
@@ -1016,13 +1030,13 @@ impl CorpusForge {
 
 pub struct ReloadFrame {
     focus: Option<TrailId>,
-    viewport: Viewport,
-    browse_viewport: Option<Viewport>,
+    viewport: Camera,
+    browse_viewport: Option<Camera>,
     latched_saved: Vec<TrailId>,
 }
 
 impl ReloadFrame {
-    pub const fn browse(viewport: Viewport) -> Self {
+    pub const fn browse(viewport: Camera) -> Self {
         Self {
             focus: None,
             viewport,
@@ -1031,7 +1045,7 @@ impl ReloadFrame {
         }
     }
 
-    pub const fn viewport(&self) -> Viewport {
+    pub const fn viewport(&self) -> Camera {
         self.viewport
     }
 }
@@ -1041,13 +1055,17 @@ fn raise_region_vector(
     root: &Path,
     regions: &[SurveyRegion],
     offline: bool,
-) -> Result<Option<VectorField>> {
-    region_vector_source(root, regions)?
-        .map(|source| VectorField::raise(ctx, source, offline, ParkingAtlas::default()))
+) -> Result<Option<Basemap>> {
+    region_vector_source(root, regions, offline)?
+        .map(|source| Basemap::raise(ctx, source, TrailSheet, ENVELOPE))
         .transpose()
 }
 
-fn region_vector_source(root: &Path, regions: &[SurveyRegion]) -> Result<Option<BasemapSource>> {
+fn region_vector_source(
+    root: &Path,
+    regions: &[SurveyRegion],
+    offline: bool,
+) -> Result<Option<Supply>> {
     let bounds = regions
         .iter()
         .map(|region| region.bounds)
@@ -1055,13 +1073,13 @@ fn region_vector_source(root: &Path, regions: &[SurveyRegion]) -> Result<Option<
     if bounds.is_empty() {
         return Ok(None);
     }
-    BasemapSource::regions(root, &bounds).map(Some)
+    map_source::managed(root, &bounds, offline).map(Some)
 }
 
 fn resurrect_workbench(
     session_state: &SessionState,
     regions_empty: bool,
-) -> (Viewport, WorkbenchView, Fit, String) {
+) -> (Camera, WorkbenchView, Fit, String) {
     let browse_viewport = session_state.viewport;
     if let Some(draft) = session_state.manual_draft.clone() {
         let viewport = draft.viewport;
@@ -1082,7 +1100,7 @@ fn resurrect_workbench(
             "Restored an unfinished trail; preparing its route…".to_owned(),
         );
     }
-    let viewport = browse_viewport.unwrap_or(Viewport::WORLD);
+    let viewport = browse_viewport.unwrap_or(Camera::WORLD);
     let fit = match (browse_viewport, regions_empty) {
         (Some(_), _) => Fit::None,
         (None, false) => Fit::Regions,
@@ -1134,21 +1152,22 @@ impl TrailApp {
         session_state_path: PathBuf,
         trail_data: trailgen_data::TrailDataConfig,
         indexed: Option<&trailgen_data::Summary>,
-        retained_vector: &mut VectorField,
+        retained_vector: &mut Basemap,
     ) -> Result<Self> {
         let app = Self::raise_shell(ctx, root, offline, session_state_path, trail_data, indexed)?;
-        let source = region_vector_source(&app.root, &app.regions)?
+        let source = region_vector_source(&app.root, &app.regions, offline)?
             .context("survey promotion has no map area")?;
-        let _retired = retained_vector.retarget(ctx, source, offline, ParkingAtlas::default())?;
+        retained_vector.retarget(ctx, source)?;
         Ok(app.settled_after_raise())
     }
 
-    pub(crate) fn inherit_survey_vector(&mut self, vector: VectorField) {
+    pub(crate) fn inherit_survey_vector(&mut self, vector: Basemap) {
         assert!(
             self.vector.is_none(),
             "trail workbench already owns a basemap"
         );
         self.vector = Some(vector);
+        self.parking_revision = self.parking_revision.saturating_add(1);
     }
 
     fn raise_shell(
@@ -1174,7 +1193,8 @@ impl TrailApp {
         let projection_forge = ProjectionForge::spawn(ctx)?;
         let export_forge = ExportForge::spawn(ctx)?;
         let legacy_routes_pending = project.library.legacy_routes_pending();
-        let armament = CorpusForge::spawn(ctx, project.root.clone(), legacy_routes_pending)?;
+        let armament =
+            CorpusForge::spawn(ctx, project.root.clone(), legacy_routes_pending, offline)?;
         let Project {
             root,
             config,
@@ -1183,7 +1203,6 @@ impl TrailApp {
         let (viewport, view, fit, status) =
             resurrect_workbench(&session_state, trail_data.regions.is_empty());
         let panel_activation = initial_panel_activation(&view);
-        let cartography = map::CartographicClock::new(viewport);
         let state_scribe = raise_state_scribe(ctx, &root, session_state_path)?;
         Ok(Self {
             root,
@@ -1217,8 +1236,8 @@ impl TrailApp {
             trail_coloring: session_state.trail_coloring,
             viewport,
             map_probe: None,
-            cartography,
-            scale_bar: map::ScaleBar::default(),
+            cartography: CartographicClock::new(viewport),
+            scale_bar: ScaleBar::default(),
             focus_frame: FocusFrame::default(),
             fit,
             serial: 0,
@@ -1226,6 +1245,8 @@ impl TrailApp {
             trailhead_posture: TrailheadPosture::default(),
             trailhead_drag: None,
             vector: None,
+            parking: ParkingAtlas::default(),
+            parking_revision: 0,
             relief,
             regions: trail_data.regions,
             region_names: trail_data.region_names,
@@ -1358,7 +1379,7 @@ impl TrailApp {
             .deadline()
             .into_iter()
             .chain(self.civic.service_deadline())
-            .chain(self.vector.as_ref().and_then(VectorField::service_deadline))
+            .chain(self.vector.as_ref().and_then(Basemap::service_deadline))
             .chain(search)
             .min()
     }
@@ -1513,17 +1534,15 @@ impl TrailApp {
             map: self.map_rect.is_positive().then(|| {
                 crate::witness::MapState::forge(
                     self.map_rect,
-                    self.viewport.center,
-                    map::world_pixels(self.viewport),
+                    self.viewport.center.xy(),
+                    self.viewport.zoom.world_points(),
                     self.trail_coloring,
                     self.vector
                         .as_ref()
-                        .map_or(0, VectorField::presented_tile_count),
-                    self.vector.as_ref().is_some_and(VectorField::painted) && self.relief.settled(),
-                    self.vector.as_ref().is_some_and(VectorField::archived),
-                    self.vector
-                        .as_ref()
-                        .map_or(0, VectorField::parking_mark_count),
+                        .map_or(0, Basemap::presented_tile_count),
+                    self.vector.as_ref().is_some_and(Basemap::painted) && self.relief.settled(),
+                    self.vector.as_ref().is_some_and(Basemap::archived),
+                    self.vector.as_ref().map_or(0, Basemap::marker_count),
                     self.map_probe.map(|coord| [coord.lon, coord.lat]),
                 )
             }),
@@ -2114,7 +2133,8 @@ impl TrailApp {
 
     fn civic_project_anchor(&self) -> Coord {
         if self.regions.is_empty() {
-            return map::world_to_coord(self.viewport.center);
+            let [lon, lat] = self.viewport.center.lon_lat();
+            return Coord::new(lon, lat);
         }
         let count = self.regions.len() as f64;
         let (lon, lat) = self.regions.iter().fold((0.0, 0.0), |(lon, lat), region| {
@@ -2249,7 +2269,12 @@ impl TrailApp {
     }
 
     fn retry_armament(&mut self, ctx: &egui::Context) {
-        match CorpusForge::spawn(ctx, self.root.clone(), self.library.legacy_routes_pending()) {
+        match CorpusForge::spawn(
+            ctx,
+            self.root.clone(),
+            self.library.legacy_routes_pending(),
+            self.offline,
+        ) {
             Ok(forge) => {
                 self.corpus = Some(CorpusTask::Preparing(forge));
                 self.trail_data_status = Some("Preparing trail network…".to_owned());
@@ -3522,7 +3547,9 @@ impl TrailApp {
         crate::witness::anchor(ui, Target::Map, response.rect);
         let regime = self.view.map_regime();
         if regime == self.map_regime {
-            self.viewport = self.viewport.preserve_visible_extent(self.map_rect, rect);
+            self.viewport = self
+                .viewport
+                .preserve_visible_extent(self.map_rect, rect, ENVELOPE);
         }
         self.map_rect = rect;
         self.map_regime = regime;
@@ -3698,12 +3725,11 @@ impl TrailApp {
         legend_rect: Option<egui::Rect>,
     ) {
         let canvas = ui.painter_at(rect);
-        let frame = map::MapFramePlan::forge(self.viewport, rect);
+        let frame = Frame::new(self.viewport, rect);
         let cartography = product_phase!(
             "map.cartographic_clock",
             self.cartography.observe(self.viewport, ui.ctx())
         );
-        let _ground = canvas.rect_filled(rect, 0.0, map::MAP_GROUND);
         let annotations = product_phase!(
             "map.cartography",
             self.forge_cartography(&canvas, frame, cartography)
@@ -3722,7 +3748,7 @@ impl TrailApp {
             civic_area::paint_boundaries(
                 &canvas,
                 frame,
-                cartography.zoom.get(),
+                cartography.zoom,
                 self.civic
                     .ready()
                     .map(|(slot, area)| (slot, Arc::clone(area))),
@@ -3733,7 +3759,10 @@ impl TrailApp {
             self.paint_edicts(&canvas, rect);
         }
         if let Some(annotations) = annotations {
-            product_phase!("map.annotations", annotations.paint(&canvas));
+            product_phase!(
+                "map.annotations",
+                annotations.paint_with(&canvas, forge::parking)
+            );
         }
         if self.shows_search_context() {
             self.paint_search_boundary(&canvas, rect);
@@ -3752,14 +3781,14 @@ impl TrailApp {
                 .as_ref()
                 .map_or_else(|| (trailhead.coord(), false), |drag| (drag.preview, true));
             map::paint_start(&canvas, coord, self.viewport, rect, seized);
-            let anchor = map::screen_at(self.viewport, rect, map::world_from_coord(coord));
+            let anchor = Frame::new(self.viewport, rect).screen_at(map::project_world(coord));
             crate::witness::rect(
                 ui.ctx(),
                 Target::TrailheadPin,
                 egui::Rect::from_center_size(anchor, vec2(24.0, 24.0)),
             );
         }
-        self.scale_bar.paint(&canvas, self.viewport, rect);
+        self.scale_bar.paint(&canvas, frame, ScaleStyle::Light);
         let _edge = canvas.rect_stroke(
             rect.shrink(0.5),
             0.0,
@@ -3861,7 +3890,7 @@ impl TrailApp {
         let Some(coord) = self.profile_cursor.marker else {
             return;
         };
-        let center = map::screen_at(self.viewport, rect, map::world_from_coord(coord));
+        let center = Frame::new(self.viewport, rect).screen_at(map::project_world(coord));
         let _shadow = painter.circle_stroke(
             center,
             7.5,
@@ -3874,7 +3903,7 @@ impl TrailApp {
         let Some(coord) = self.map_probe else {
             return;
         };
-        let anchor = map::screen_at(self.viewport, rect, map::world_from_coord(coord));
+        let anchor = Frame::new(self.viewport, rect).screen_at(map::project_world(coord));
         if !rect.contains(anchor) {
             return;
         }
@@ -3897,34 +3926,41 @@ impl TrailApp {
     fn forge_cartography(
         &mut self,
         painter: &egui::Painter,
-        frame: map::MapFramePlan,
-        cartography: map::CartographicPlan,
-    ) -> Option<Arc<annotation::Composition>> {
-        let vector = self.vector.as_mut()?;
+        frame: Frame,
+        cartography: CartographicPlan,
+    ) -> Option<Arc<AnnotationComposition>> {
+        let Some(basemap) = &mut self.vector else {
+            painter.rect_filled(frame.rect, 0.0, map::MAP_GROUND);
+            return None;
+        };
+        basemap.survey_with_plan(frame, painter.ctx(), cartography);
+        basemap.paint_paper(painter, frame);
         product_phase!(
             "cartography.vector_fills",
-            vector.paint_fills(painter, frame, cartography)
+            basemap.paint_fills(painter, frame)
         );
         let relief = &self.relief;
+        let parking = &self.parking;
+        let revision = relief.revision().saturating_add(self.parking_revision);
         let annotations = product_phase!("cartography.compose_annotations", {
-            vector.compose_annotations(painter, frame, cartography, relief.revision(), || {
-                relief.annotations(frame, cartography)
+            basemap.compose_annotations_with(painter, frame, revision, |plan| {
+                (relief.annotations(frame, plan.zoom), parking.visible(frame))
             })
         });
         let gaps = annotations.contour_gaps();
         product_phase!(
             "cartography.relief",
-            self.relief.paint(painter, frame, Arc::clone(&gaps))
+            self.relief.paint(painter, frame, gaps)
         );
         product_phase!(
             "cartography.vector_strokes",
-            vector.paint_strokes(painter, frame, gaps)
+            basemap.paint_strokes(painter, frame)
         );
         Some(annotations)
     }
 
     fn paint_trails(&mut self, painter: &egui::Painter, rect: egui::Rect) {
-        let frame = map::MapFramePlan::forge(self.viewport, rect);
+        let frame = Frame::new(self.viewport, rect);
         let focused_saved = match &self.view {
             WorkbenchView::Focus(Focus::Saved(id)) => Some(id.clone()),
             WorkbenchView::Browse
@@ -4001,7 +4037,7 @@ impl TrailApp {
     fn paint_latched_saved(
         &mut self,
         painter: &egui::Painter,
-        frame: map::MapFramePlan,
+        frame: Frame,
         skip: Option<&TrailId>,
     ) -> bool {
         let mut any_projection = false;
@@ -4081,7 +4117,10 @@ impl TrailApp {
                 .and_then(|editor| editor.drag.as_ref())
                 .map(|drag| (drag.slot, drag.grab))
         {
-            self.preview_editor_support(map::coord_at(self.viewport, rect, pointer - grab), slot);
+            self.preview_editor_support(
+                map::coord_at(Frame::new(self.viewport, rect), pointer - grab),
+                slot,
+            );
         }
         if ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary)) {
             self.finish_editor_drag();
@@ -4099,10 +4138,16 @@ impl TrailApp {
             if let Some(slot) = support_under_pointer {
                 self.toggle_support_callout(ui.ctx(), slot);
             } else if let Some(pointer) = pointer {
-                self.place_map_probe(ui.ctx(), map::coord_at(self.viewport, rect, pointer));
+                self.place_map_probe(
+                    ui.ctx(),
+                    map::coord_at(Frame::new(self.viewport, rect), pointer),
+                );
             }
         } else if alt_click && let Some(pointer) = pointer {
-            self.place_map_probe(ui.ctx(), map::coord_at(self.viewport, rect, pointer));
+            self.place_map_probe(
+                ui.ctx(),
+                map::coord_at(Frame::new(self.viewport, rect), pointer),
+            );
         } else if excision_click {
             if let Some(slot) = support_under_pointer {
                 self.excise_editor_support(slot);
@@ -4112,12 +4157,19 @@ impl TrailApp {
             && support_under_pointer.is_none()
             && let Some(pointer) = pointer
         {
-            self.place_editor_support(map::coord_at(self.viewport, rect, pointer), None, true);
+            self.place_editor_support(
+                map::coord_at(Frame::new(self.viewport, rect), pointer),
+                None,
+                true,
+            );
         } else if response.clicked()
             && self.trailhead_posture.placing()
             && let Some(pointer) = response.interact_pointer_pos()
         {
-            self.place_trailhead(map::coord_at(self.viewport, rect, pointer), pointer);
+            self.place_trailhead(
+                map::coord_at(Frame::new(self.viewport, rect), pointer),
+                pointer,
+            );
         } else if response.clicked_by(egui::PointerButton::Primary)
             && !trailhead.captured
             && !self.view.is_editing()
@@ -4128,7 +4180,7 @@ impl TrailApp {
             && let Some(pointer) = pointer
         {
             self.edict_segment(
-                map::coord_at(self.viewport, rect, pointer),
+                map::coord_at(Frame::new(self.viewport, rect), pointer),
                 click_modifiers.is_some_and(|modifiers| modifiers.shift),
             );
         }
@@ -4155,7 +4207,7 @@ impl TrailApp {
         else {
             return TrailheadGesture::default();
         };
-        let anchor = map::screen_at(self.viewport, rect, map::world_from_coord(coord));
+        let anchor = Frame::new(self.viewport, rect).screen_at(map::project_world(coord));
         let (pointer, pressed, released, down) = ui.input(|input| {
             (
                 input.pointer.interact_pos(),
@@ -4180,7 +4232,7 @@ impl TrailApp {
         if (down || released)
             && let (Some(drag), Some(pointer)) = (&mut self.trailhead_drag, pointer)
         {
-            drag.preview = map::coord_at(self.viewport, rect, pointer - drag.grab);
+            drag.preview = map::coord_at(Frame::new(self.viewport, rect), pointer - drag.grab);
         }
         let seized = self.trailhead_drag.is_some();
         if seized || hot {
@@ -4203,7 +4255,7 @@ impl TrailApp {
         if drag.preview == drag.origin {
             return;
         }
-        let pointer = map::screen_at(self.viewport, rect, map::world_from_coord(drag.preview));
+        let pointer = Frame::new(self.viewport, rect).screen_at(map::project_world(drag.preview));
         self.place_trailhead(drag.preview, pointer);
     }
 
@@ -4217,11 +4269,8 @@ impl TrailApp {
         else {
             return;
         };
-        let anchor = map::screen_at(
-            self.viewport,
-            rect,
-            map::world_from_coord(editor.support_points[slot].coord()),
-        );
+        let anchor = Frame::new(self.viewport, rect)
+            .screen_at(map::project_world(editor.support_points[slot].coord()));
         editor.drag = Some(PinDrag {
             slot,
             before: editor.sketch(),
@@ -4283,14 +4332,14 @@ impl TrailApp {
         let attribution = if self
             .vector
             .as_ref()
-            .is_some_and(VectorField::has_presented_tiles)
+            .is_some_and(Basemap::has_presented_tiles)
         {
             "PROTOMAPS · © OPENSTREETMAP · "
         } else {
             ""
         };
         let footer = painter.layout_no_wrap(
-            format!("{attribution}Z {:.2}", self.viewport.zoom),
+            format!("{attribution}Z {:.2}", self.viewport.zoom.get()),
             chrome::spatial_font(painter.ctx(), 9.5, egui::FontFamily::Monospace),
             Color32::from_black_alpha(190),
         );
@@ -4449,7 +4498,7 @@ impl TrailApp {
             .rev()
             .find_map(|(slot, support)| {
                 let anchor =
-                    map::screen_at(self.viewport, rect, map::world_from_coord(support.coord()));
+                    Frame::new(self.viewport, rect).screen_at(map::project_world(support.coord()));
                 chrome::ForgePin::new(anchor)
                     .size(chrome::MechanismSize::Medium)
                     .grip()
@@ -4472,7 +4521,7 @@ impl TrailApp {
             .input(|input| (input.modifiers.shift, input.pointer.hover_pos()));
         for (slot, support) in editor.support_points.iter().enumerate() {
             let anchor =
-                map::screen_at(self.viewport, rect, map::world_from_coord(support.coord()));
+                Frame::new(self.viewport, rect).screen_at(map::project_world(support.coord()));
             let hardware = chrome::ForgePin::new(anchor).size(chrome::MechanismSize::Medium);
             if editor.coordinate_callouts[slot] {
                 let plate = paint_coordinate_callout(painter, rect, anchor, support.coord());
@@ -4536,7 +4585,8 @@ impl TrailApp {
                 .and_then(|editor| editor.realization.as_ref())
                 .and_then(|realization| realization.support_insertion(requested))
                 .filter(|insertion| {
-                    insertion.distance_m <= map::meters_per_point(self.viewport) * 11.0
+                    insertion.distance_m
+                        <= Frame::new(self.viewport, self.map_rect).meters_per_point() * 11.0
                 })
                 .map(|insertion| insertion.slot)
         });
@@ -4728,7 +4778,9 @@ impl TrailApp {
         let Some(projection) = sinew.finder_index.edges().project(&sinew.graph, requested) else {
             return;
         };
-        if projection.distance_m > map::meters_per_point(self.viewport) * 11.0 {
+        if projection.distance_m
+            > Frame::new(self.viewport, self.map_rect).meters_per_point() * 11.0
+        {
             "Click closer to a trail segment.".clone_into(&mut self.status);
             return;
         }
@@ -4963,9 +5015,6 @@ impl TrailApp {
                 | SearchEvent::Stopped { .. } => {}
             }
         }
-        if let Some(vector) = &mut self.vector {
-            vector.absorb(ctx);
-        }
         self.relief.absorb();
     }
 
@@ -5111,7 +5160,7 @@ impl TrailApp {
                 TrailDataEvent::Ready(Some(summary)) => {
                     self.regions = summary.regions;
                     self.trail_data_status = Some("Preparing the updated trail map…".to_owned());
-                    match CorpusForge::spawn(ctx, self.root.clone(), false) {
+                    match CorpusForge::spawn(ctx, self.root.clone(), false, self.offline) {
                         Ok(forge) => self.corpus = Some(CorpusTask::Preparing(forge)),
                         Err(err) => {
                             self.corpus = None;
@@ -5158,21 +5207,16 @@ impl TrailApp {
         if !initial {
             self.relief.retarget(ctx, &self.root)?;
         }
-        let vector_retired = if let Some(vector) = &mut self.vector {
-            Some(if initial {
-                vector.bind_parking(ctx, armament.parking)
-            } else {
-                vector.retarget(ctx, armament.source, self.offline, armament.parking)?
-            })
+        if let Some(basemap) = &mut self.vector {
+            if !initial {
+                basemap.retarget(ctx, armament.source)?;
+            }
         } else {
-            self.vector = Some(VectorField::raise(
-                ctx,
-                armament.source,
-                self.offline,
-                armament.parking,
-            )?);
-            None
-        };
+            self.vector = Some(Basemap::raise(ctx, armament.source, TrailSheet, ENVELOPE)?);
+        }
+        self.parking_revision = self.parking_revision.saturating_add(1);
+        let parking_retired = std::mem::replace(&mut self.parking, armament.parking);
+        ctx.request_repaint();
         if !initial {
             if matches!(self.view.focus(), Some(Focus::Candidate { .. })) {
                 self.dissolve_focus();
@@ -5187,7 +5231,7 @@ impl TrailApp {
             self.sinew.replace(armament.sinew),
             std::mem::take(&mut self.candidates),
             std::mem::take(&mut self.forge_phase),
-            vector_retired,
+            parking_retired,
         );
         let _reaper = thread::Builder::new()
             .name("trail-corpus-reaper".to_owned())
@@ -5598,10 +5642,9 @@ impl TrailApp {
 
     fn apply_fit(&mut self, rect: egui::Rect) {
         let viewport = match &self.fit {
-            Fit::Graph => self
-                .sinew
-                .as_ref()
-                .map(|sinew| Viewport::fit_graph(&sinew.graph, rect)),
+            Fit::Graph => self.sinew.as_ref().map(|sinew| {
+                map::fit_coords(sinew.graph.vertices.iter().map(|vertex| vertex.coord), rect)
+            }),
             Fit::Regions => Some(map::fit_coords(
                 self.regions.iter().flat_map(|region| {
                     let bounds = region.bounds;
@@ -5619,16 +5662,16 @@ impl TrailApp {
                 .and_then(|route| {
                     self.sinew
                         .as_ref()
-                        .map(|sinew| Viewport::fit_route(&sinew.graph, route, rect))
+                        .map(|sinew| map::fit_coords(route.geometry(&sinew.graph).points, rect))
                 }),
             Fit::Saved(id) => self
                 .library
                 .trail(id)
-                .map(|trail| Viewport::fit_saved(trail, rect)),
+                .map(|trail| map::fit_coords(trail.geometry().points, rect)),
             Fit::Civic(key) => self
                 .civic
                 .area(key)
-                .map(|area| map::fit_coords(area.bounds.fit_points().into_iter(), rect)),
+                .map(|area| map::fit_coords(area.bounds.fit_points(), rect)),
             Fit::None => None,
         };
         if let Some(viewport) = viewport {
@@ -6481,10 +6524,7 @@ mod tests {
             origin: EditorOrigin::New,
             return_to: EditorReturn {
                 focus: None,
-                viewport: Viewport {
-                    center: [0.5, 0.5],
-                    zoom: 2.0,
-                },
+                viewport: Camera::WORLD,
             },
             shape: RouteShape::OutAndBack,
             support_points: vec![first],
@@ -6537,7 +6577,7 @@ mod tests {
             EditorOrigin::New,
             EditorReturn {
                 focus: None,
-                viewport: Viewport::WORLD,
+                viewport: Camera::WORLD,
             },
             RouteShape::Open,
             vec![first],
@@ -6591,10 +6631,10 @@ mod tests {
             origin: EditorOrigin::Candidate,
             return_to: EditorReturn {
                 focus: Some(Focus::Candidate { identity: 0 }),
-                viewport: Viewport {
-                    center: [0.5, 0.5],
-                    zoom: 14.0,
-                },
+                viewport: Camera::new(
+                    World::EQUATOR,
+                    Zoom::new(14.0).expect("representable test zoom"),
+                ),
             },
             shape: RouteShape::Loop,
             coordinate_callouts: vec![false; trail.support_points.len()],

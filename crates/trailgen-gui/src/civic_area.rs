@@ -10,6 +10,7 @@ use eternalist_apps::{
     NativeWake, ScribeOutcome, SettledScribe,
     responsiveness::{Drain, SupersedingSender, superseding_channel},
 };
+use eternalist_cartography::{Frame, World, Zoom};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -202,6 +203,12 @@ struct LineChunk {
 struct Sample {
     world: [f64; 2],
     arc: f64,
+}
+
+impl Sample {
+    fn screen_at(self, frame: Frame) -> Pos2 {
+        frame.screen_at(World::new(self.world).expect("finite civic boundary"))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1227,8 +1234,8 @@ pub struct CivicLabel {
 
 pub fn paint_boundaries(
     painter: &Painter,
-    frame: map::MapFramePlan,
-    settled_zoom: f64,
+    frame: Frame,
+    settled_zoom: Zoom,
     areas: impl IntoIterator<Item = (usize, Arc<CivicArea>)>,
 ) -> Vec<CivicLabel> {
     let visible = {
@@ -1240,21 +1247,21 @@ pub fn paint_boundaries(
             south,
         }
     };
-    let hatch_spacing = hatch_spacing(256.0 * settled_zoom.exp2());
+    let hatch_spacing = hatch_spacing(settled_zoom.world_points());
     let mut labels = Vec::new();
     for (ordinal, area) in areas {
         let color = civic_color(ordinal);
         let mut shapes = Vec::new();
         let mut label = None;
         for ring in &area.rings {
-            for chunk in &ring.level(settled_zoom).chunks {
+            for chunk in &ring.level(settled_zoom.get()).chunks {
                 if !chunk.bounds.intersects(visible) {
                     continue;
                 }
                 let points = chunk
                     .samples
                     .iter()
-                    .map(|sample| map::screen_at(frame.viewport, frame.rect, sample.world))
+                    .map(|sample| sample.screen_at(frame))
                     .collect::<Vec<_>>();
                 shapes.push(Shape::line(
                     points.clone(),
@@ -1330,7 +1337,7 @@ fn hatch_spacing(world_points: f64) -> f64 {
 
 fn paint_hatches(
     shapes: &mut Vec<Shape>,
-    frame: map::MapFramePlan,
+    frame: Frame,
     chunk: &LineChunk,
     spacing: f64,
     color: Color32,
@@ -1340,8 +1347,8 @@ fn paint_hatches(
         if end.arc <= start.arc {
             continue;
         }
-        let a = map::screen_at(frame.viewport, frame.rect, start.world);
-        let b = map::screen_at(frame.viewport, frame.rect, end.world);
+        let a = start.screen_at(frame);
+        let b = end.screen_at(frame);
         let Some((low, high)) = clip_parameters(frame.rect.expand(4.0), a, b) else {
             continue;
         };
@@ -1386,15 +1393,10 @@ fn civic_ink(color: Color32) -> Color32 {
     Color32::from_rgb(dim(color.r()), dim(color.g()), dim(color.b()))
 }
 
-fn best_label(
-    best: &mut Option<(f32, Pos2, f32)>,
-    canvas: Rect,
-    frame: map::MapFramePlan,
-    chunk: &LineChunk,
-) {
+fn best_label(best: &mut Option<(f32, Pos2, f32)>, canvas: Rect, frame: Frame, chunk: &LineChunk) {
     for pair in chunk.samples.windows(2) {
-        let a = map::screen_at(frame.viewport, frame.rect, pair[0].world);
-        let b = map::screen_at(frame.viewport, frame.rect, pair[1].world);
+        let a = pair[0].screen_at(frame);
+        let b = pair[1].screen_at(frame);
         let Some((a, b)) = clip_segment(canvas, a, b) else {
             continue;
         };

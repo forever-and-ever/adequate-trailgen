@@ -14,7 +14,7 @@ resolver = "3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/forever-and-ever/adequate-trailgen"
-rust-version = "1.98.1"
+rust-version = "1.99.0"
 
 [workspace.dependencies]
 anyhow = "1.0.104"
@@ -23,13 +23,12 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 clap = { version = "4.6.6", features = ["derive"] }
 crossbeam-channel = "0.5.16"
 directories = "6.0.0"
-brass_poolrooms = "0.16.0"
+brass_poolrooms = "0.16.2"
 egui = "=0.36.1"
-eternalist-apps = "0.13.0"
+eternalist-apps = ">=0.14, <0.16"
+eternalist-cartography = "0.1.0"
 fast-mvt = { version = "0.6.2", default-features = false, features = ["reader"] }
-futures-util = "0.3.34"
 geo-types = "0.7.20"
-lyon_tessellation = "1.0.21"
 num-traits = "0.2.19"
 pmtiles = { version = "0.24.0", default-features = false, features = ["http-async", "mmap-async-tokio", "reqwest-rustls", "write"] }
 png = "0.18.1"
@@ -48,7 +47,6 @@ shapefile = "0.9.0"
 tempfile = "3.27.0"
 thiserror = "2.0.20"
 tiff = "0.11.3"
-tokio = { version = "1.53.1", features = ["rt"] }
 toml = "1.1.5"
 tracing = "0.1.44"
 tracing-chrome = "0.7.2"

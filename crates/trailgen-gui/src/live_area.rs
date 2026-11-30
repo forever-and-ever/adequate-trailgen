@@ -1,6 +1,7 @@
 use crate::chrome;
-use crate::map::{self, Viewport};
+use crate::map;
 use egui::{Color32, CursorIcon, Painter, Pos2, Rect, Response, Stroke, Ui, pos2, vec2};
+use eternalist_cartography::{Camera, Frame};
 use std::collections::BTreeMap;
 use trailgen_contract::{AreaCorner, Target};
 use trailgen_core::{Coord, source::GeoBounds};
@@ -76,7 +77,7 @@ impl RegionHandles {
 
     pub fn interact(
         &mut self,
-        viewport: Viewport,
+        viewport: Camera,
         ui: &Ui,
         canvas: Rect,
         regions: &[SurveyRegion],
@@ -165,7 +166,7 @@ impl RegionDraft {
 
     pub fn interact(
         &mut self,
-        viewport: Viewport,
+        viewport: Camera,
         ui: &Ui,
         response: &Response,
         rect: Rect,
@@ -200,8 +201,8 @@ impl RegionDraft {
             return RegionDraftEvent::Fault("MAP AREA IS TOO SMALL; DRAG A WIDER RECTANGLE");
         }
         self.active = false;
-        let a = map::coord_at(viewport, rect, anchor);
-        let b = map::coord_at(viewport, rect, cursor);
+        let a = map::coord_at(Frame::new(viewport, rect), anchor);
+        let b = map::coord_at(Frame::new(viewport, rect), cursor);
         RegionDraftEvent::Committed(GeoBounds::new(
             a.lon.min(b.lon),
             a.lat.min(b.lat),
@@ -211,10 +212,10 @@ impl RegionDraft {
     }
 
     #[must_use]
-    pub fn preview(&self, viewport: Viewport, rect: Rect) -> Option<GeoBounds> {
+    pub fn preview(&self, viewport: Camera, rect: Rect) -> Option<GeoBounds> {
         let (anchor, cursor) = self.anchor.zip(self.cursor)?;
-        let a = map::coord_at(viewport, rect, anchor);
-        let b = map::coord_at(viewport, rect, cursor);
+        let a = map::coord_at(Frame::new(viewport, rect), anchor);
+        let b = map::coord_at(Frame::new(viewport, rect), cursor);
         Some(GeoBounds::new(
             a.lon.min(b.lon),
             a.lat.min(b.lat),
@@ -226,7 +227,7 @@ impl RegionDraft {
 
 #[derive(Clone, Copy)]
 pub struct Scene<'a> {
-    pub viewport: Viewport,
+    pub viewport: Camera,
     pub canvas: Rect,
     pub regions: &'a [SurveyRegion],
     pub names: &'a BTreeMap<String, String>,
@@ -300,7 +301,7 @@ pub fn paint(painter: &Painter, scene: Scene<'_>) {
 }
 
 fn nearest_handle(
-    viewport: Viewport,
+    viewport: Camera,
     canvas: Rect,
     regions: &[SurveyRegion],
     pointer: Pos2,
@@ -324,15 +325,17 @@ fn nearest_handle(
 }
 
 fn move_corner(
-    viewport: Viewport,
+    viewport: Camera,
     canvas: Rect,
     bounds: GeoBounds,
     corner: usize,
     pointer: Pos2,
 ) -> GeoBounds {
-    let coord = map::coord_at(viewport, canvas, pointer);
-    let east_gap = map::coord_at(viewport, canvas, pointer + vec2(12.0, 0.0)).lon - coord.lon;
-    let south_gap = coord.lat - map::coord_at(viewport, canvas, pointer + vec2(0.0, 12.0)).lat;
+    let coord = map::coord_at(Frame::new(viewport, canvas), pointer);
+    let east_gap =
+        map::coord_at(Frame::new(viewport, canvas), pointer + vec2(12.0, 0.0)).lon - coord.lon;
+    let south_gap =
+        coord.lat - map::coord_at(Frame::new(viewport, canvas), pointer + vec2(0.0, 12.0)).lat;
     let mut moved = bounds;
     match corner {
         0 => {
@@ -358,7 +361,7 @@ fn move_corner(
 
 fn paint_handles(
     painter: &Painter,
-    viewport: Viewport,
+    viewport: Camera,
     canvas: Rect,
     slot: usize,
     bounds: GeoBounds,
@@ -385,14 +388,14 @@ fn paint_handles(
     }
 }
 
-fn corner_points(viewport: Viewport, canvas: Rect, bounds: GeoBounds) -> [Pos2; 4] {
+fn corner_points(viewport: Camera, canvas: Rect, bounds: GeoBounds) -> [Pos2; 4] {
     [
         Coord::new(bounds.west, bounds.north),
         Coord::new(bounds.east, bounds.north),
         Coord::new(bounds.east, bounds.south),
         Coord::new(bounds.west, bounds.south),
     ]
-    .map(|coord| map::screen_at(viewport, canvas, map::world_from_coord(coord)))
+    .map(|coord| Frame::new(viewport, canvas).screen_at(map::project_world(coord)))
 }
 
 fn paint_dead_ground(painter: &Painter, canvas: Rect, live: &[Rect]) {
@@ -445,17 +448,11 @@ fn paint_dead_ground(painter: &Painter, canvas: Rect, live: &[Rect]) {
     }
 }
 
-fn screen_rect(viewport: Viewport, canvas: Rect, bounds: GeoBounds) -> Option<Rect> {
-    let north_west = map::screen_at(
-        viewport,
-        canvas,
-        map::world_from_coord(Coord::new(bounds.west, bounds.north)),
-    );
-    let south_east = map::screen_at(
-        viewport,
-        canvas,
-        map::world_from_coord(Coord::new(bounds.east, bounds.south)),
-    );
+fn screen_rect(viewport: Camera, canvas: Rect, bounds: GeoBounds) -> Option<Rect> {
+    let north_west = Frame::new(viewport, canvas)
+        .screen_at(map::project_world(Coord::new(bounds.west, bounds.north)));
+    let south_east = Frame::new(viewport, canvas)
+        .screen_at(map::project_world(Coord::new(bounds.east, bounds.south)));
     let rect = Rect::from_two_pos(north_west, south_east).intersect(canvas);
     rect.is_positive().then_some(rect)
 }

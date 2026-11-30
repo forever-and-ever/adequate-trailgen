@@ -71,22 +71,6 @@ impl AtomicReplacement {
     }
 }
 
-pub fn owns_staging_path(target: &Path, candidate: &Path) -> bool {
-    let Some(target) = target.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let Some(candidate) = candidate.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    candidate
-        .strip_prefix(target)
-        .and_then(|suffix| suffix.strip_prefix(".atomic-"))
-        .and_then(|suffix| suffix.strip_suffix(".partial"))
-        .is_some_and(|identity| {
-            !identity.is_empty() && identity.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        })
-}
-
 pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut replacement = AtomicReplacement::raise(path)?;
     let mut file = replacement.take_file()?;
@@ -124,19 +108,6 @@ mod tests {
 
         assert_eq!(fs::read(&target)?, b"second");
         assert_eq!(fs::read_dir(temp.path())?.count(), 1);
-        let archive = Path::new("basemap.pmtiles");
-        assert!(owns_staging_path(
-            archive,
-            Path::new("basemap.pmtiles.atomic-a71B.partial")
-        ));
-        assert!(!owns_staging_path(
-            archive,
-            Path::new("dem.pmtiles.atomic-a71B.partial")
-        ));
-        assert!(!owns_staging_path(
-            archive,
-            Path::new("basemap.pmtiles.backup.partial")
-        ));
         Ok(())
     }
 }

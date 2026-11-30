@@ -1,8 +1,6 @@
-use crate::{
-    library::SearchBoundary,
-    map::{self, Viewport},
-};
+use crate::{library::SearchBoundary, map};
 use egui::{Color32, CursorIcon, Painter, Pos2, Rect, Response, Shape, Stroke, Ui};
+use eternalist_cartography::{Camera, Frame};
 use trailgen_core::Coord;
 
 const SAMPLE_DISTANCE_POINTS: f32 = 4.0;
@@ -40,7 +38,7 @@ impl BoundaryDraft {
 
     pub fn interact(
         &mut self,
-        viewport: Viewport,
+        viewport: Camera,
         ui: &Ui,
         response: &Response,
         rect: Rect,
@@ -75,7 +73,7 @@ impl BoundaryDraft {
         }
         let points = stroke
             .into_iter()
-            .map(|point| map::coord_at(viewport, rect, point))
+            .map(|point| map::coord_at(Frame::new(viewport, rect), point))
             .collect::<Vec<_>>();
         match SearchBoundary::forge(points) {
             Ok(boundary) => BoundaryEvent::Committed(boundary),
@@ -100,7 +98,7 @@ impl BoundaryDraft {
 
 pub fn paint(
     painter: &Painter,
-    viewport: Viewport,
+    viewport: Camera,
     canvas: Rect,
     boundary: Option<&SearchBoundary>,
     preview: &[Pos2],
@@ -111,11 +109,8 @@ pub fn paint(
             .iter()
             .copied()
             .map(|point| {
-                map::screen_at(
-                    viewport,
-                    canvas,
-                    map::world_from_coord(Coord::new(point.lon, point.lat)),
-                )
+                Frame::new(viewport, canvas)
+                    .screen_at(map::project_world(Coord::new(point.lon, point.lat)))
             })
             .collect::<Vec<_>>();
         paint_ring(painter, &points, SEARCH_MAGENTA);

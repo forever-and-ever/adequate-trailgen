@@ -3,13 +3,13 @@ use crate::{
     application_paths::{ApplicationPaths, PRODUCT},
     projects::Workbench,
     trail_map::TrailMapGpu,
-    vector_map::VectorMapGpu,
 };
 use anyhow::Result;
 use eternalist_apps::{
     Capabilities, Ingress, NativeApp, ProductIdentity, WindowSpec,
     egui_wgpu::{Renderer, wgpu},
 };
+use eternalist_cartography::Basemap;
 use std::time::Instant;
 
 pub fn run(
@@ -67,11 +67,14 @@ impl NativeApp for Workbench {
         renderer: &mut Renderer,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
-        _capabilities: Capabilities,
+        capabilities: Capabilities,
     ) {
-        let _prior = renderer
-            .callback_resources
-            .insert(VectorMapGpu::new(device, format));
+        Basemap::install_gpu(
+            &mut renderer.callback_resources,
+            device,
+            format,
+            capabilities,
+        );
         let _prior = renderer
             .callback_resources
             .insert(TrailMapGpu::new(device, format));

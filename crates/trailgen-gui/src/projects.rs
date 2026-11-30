@@ -2,17 +2,17 @@ use crate::{
     ProjectIntent,
     app::{Action as TrailAction, ReloadFrame, TrailApp, forge_water},
     application_paths::{ApplicationPaths, ProjectPlace, create_project},
-    basemap::Source as BasemapSource,
     chrome,
     commands::{self, Context as CommandContext, Edict},
     configuration::{BASE_PACE_SETTING, Configuration, MAX_BASE_PACE_KMH, MIN_BASE_PACE_KMH},
     live_area::{self, RegionDraft, RegionDraftEvent, RegionHandles, ResizeEvent},
-    map::{self, Viewport},
+    map::{self, ENVELOPE},
+    map_source,
     session_state::SessionState,
+    sheet::TrailSheet,
     trail_data::{
         Event as TrailDataEvent, Mutation as TrailDataMutation, TrailData, progress_status,
     },
-    vector_field::{ParkingAtlas, VectorField},
 };
 use anyhow::{Context as _, Result, ensure};
 use brass_poolrooms::water::{Frame as WaterFrame, Surface};
@@ -25,6 +25,9 @@ use eternalist_apps::{
     panel_navigation::PanelNavigator,
     responsiveness::{Drain, DrainBudget},
     settings::{SettingsFile, SettingsSheet},
+};
+use eternalist_cartography::{
+    Basemap, Camera, CartographicClock, Frame, ScaleBar, ScaleStyle, Zoom,
 };
 use std::{
     collections::BTreeMap,
@@ -567,10 +570,10 @@ struct SurveyWorkbench {
     corpus_status: String,
     offline: bool,
     fault: Option<String>,
-    vector: Option<VectorField>,
-    viewport: Viewport,
-    cartography: map::CartographicClock,
-    scale_bar: map::ScaleBar,
+    vector: Option<Basemap>,
+    viewport: Camera,
+    cartography: CartographicClock,
+    scale_bar: ScaleBar,
     fit_regions: bool,
     region_draft: RegionDraft,
     area_handles: RegionHandles,
@@ -593,17 +596,13 @@ impl SurveyWorkbench {
         let config = trailgen_data::project_config(&place.root)?;
         let session_state = SessionState::load(&session_state_path, &place.root);
         let fit_regions = session_state.viewport.is_none() && !config.regions.is_empty();
-        let viewport = session_state.viewport.unwrap_or_else(|| Viewport {
-            center: map::world_from_coord(Coord::new(-98.5, 39.5)),
-            zoom: 4.2,
+        let viewport = session_state.viewport.unwrap_or_else(|| {
+            Camera::new(
+                map::project_world(Coord::new(-98.5, 39.5)),
+                Zoom::new(4.2).expect("representable survey zoom"),
+            )
         });
-        let vector = VectorField::raise(
-            ctx,
-            BasemapSource::bootstrap()?,
-            offline,
-            ParkingAtlas::default(),
-        )?;
-        let cartography = map::CartographicClock::new(viewport);
+        let vector = Basemap::raise(ctx, map_source::bootstrap(offline)?, TrailSheet, ENVELOPE)?;
         let scribe_path = session_state_path;
         let state_scribe = SettledScribe::spawn(
             "trailgen-survey-state-scribe",
@@ -626,8 +625,8 @@ impl SurveyWorkbench {
             fault: None,
             vector: Some(vector),
             viewport,
-            cartography,
-            scale_bar: map::ScaleBar::default(),
+            cartography: CartographicClock::new(viewport),
+            scale_bar: ScaleBar::default(),
             fit_regions,
             region_draft: RegionDraft::default(),
             area_handles: RegionHandles::default(),
@@ -645,13 +644,13 @@ impl SurveyWorkbench {
         Ok(project)
     }
 
-    const fn vector(&self) -> &VectorField {
+    const fn vector(&self) -> &Basemap {
         self.vector
             .as_ref()
             .expect("survey basemap escaped before workspace promotion")
     }
 
-    const fn vector_mut(&mut self) -> &mut VectorField {
+    const fn vector_mut(&mut self) -> &mut Basemap {
         self.vector
             .as_mut()
             .expect("survey basemap escaped before workspace promotion")
@@ -665,7 +664,6 @@ impl SurveyWorkbench {
     ) -> Option<WorkspaceAction> {
         let mut drain = EVENT_DRAIN.arm();
         self.absorb_persistence();
-        self.vector_mut().absorb(ui.ctx());
         let guide_invoked = self.guide.take_shortcuts(ui.ctx());
         let mut action = None;
         if !guide_invoked
@@ -1016,10 +1014,12 @@ impl SurveyWorkbench {
             .region_draft
             .interact(self.viewport, ui, &response, rect);
         let painter = ui.painter_at(rect);
-        let frame = map::MapFramePlan::forge(self.viewport, rect);
+        let frame = Frame::new(self.viewport, rect);
         let cartography = self.cartography.observe(self.viewport, ui.ctx());
-        painter.rect_filled(rect, 0.0, map::MAP_GROUND);
-        self.vector_mut().paint_base(&painter, frame, cartography);
+        let basemap = self.vector_mut();
+        basemap.survey_with_plan(frame, ui.ctx(), cartography);
+        basemap.paint_paper(&painter, frame);
+        basemap.paint_base(&painter, frame);
         live_area::paint(
             &painter,
             live_area::Scene {
@@ -1032,9 +1032,8 @@ impl SurveyWorkbench {
                 handles: handles_enabled,
             },
         );
-        self.vector_mut()
-            .paint_annotations(&painter, frame, cartography, 0, Vec::new);
-        self.scale_bar.paint(&painter, self.viewport, rect);
+        self.vector_mut().paint_lettering(&painter, frame);
+        self.scale_bar.paint(&painter, frame, ScaleStyle::Light);
         painter.rect_stroke(
             rect.shrink(0.5),
             0.0,
@@ -1130,8 +1129,8 @@ impl SurveyWorkbench {
         state.map = self.map_rect.is_positive().then(|| {
             crate::witness::MapState::forge(
                 self.map_rect,
-                self.viewport.center,
-                map::world_pixels(self.viewport),
+                self.viewport.center.xy(),
+                self.viewport.zoom.world_points(),
                 trailgen_contract::TrailColoring::Class,
                 self.vector().presented_tile_count(),
                 self.vector().painted(),

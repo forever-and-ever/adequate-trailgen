@@ -1,10 +1,11 @@
 use crate::{
     gallery::TrailSort,
     library::validate_trail_name,
-    map::{TrailColoring, Viewport},
+    map::{ENVELOPE, TrailColoring},
     persistence,
 };
 use anyhow::{Context as _, Result};
+use eternalist_cartography::Camera;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -18,7 +19,7 @@ pub struct ManualDraft {
     pub name: String,
     pub shape: RouteShape,
     pub support_points: Vec<SupportPoint>,
-    pub viewport: Viewport,
+    pub viewport: Camera,
 }
 
 impl ManualDraft {
@@ -29,15 +30,13 @@ impl ManualDraft {
                 .support_points
                 .iter()
                 .all(|support| SupportPoint::forge(support.coord()).is_some())
-            || !self.viewport.zoom.is_finite()
-            || !self.viewport.center.into_iter().all(f64::is_finite)
         {
             return None;
         }
         self.name = validate_trail_name(&self.name)
             .unwrap_or("New Trail")
             .to_owned();
-        self.viewport.normalize();
+        self.viewport = self.viewport.constrain(ENVELOPE);
         Some(self)
     }
 }
@@ -46,7 +45,7 @@ impl ManualDraft {
 #[serde(default)]
 pub struct SessionState {
     pub project: PathBuf,
-    pub viewport: Option<Viewport>,
+    pub viewport: Option<Camera>,
     pub manual_draft: Option<ManualDraft>,
     #[serde(alias = "shutters")]
     pub panel_folds: BTreeMap<String, bool>,
@@ -77,12 +76,9 @@ impl SessionState {
             .filter(|session_state| session_state.project == project)
             .unwrap_or_default();
         project.clone_into(&mut session_state.project);
-        session_state.viewport = session_state.viewport.filter(|viewport| {
-            viewport.zoom.is_finite() && viewport.center.into_iter().all(f64::is_finite)
-        });
-        if let Some(viewport) = &mut session_state.viewport {
-            viewport.normalize();
-        }
+        session_state.viewport = session_state
+            .viewport
+            .map(|camera| camera.constrain(ENVELOPE));
         session_state.manual_draft = session_state.manual_draft.and_then(ManualDraft::normalize);
         if !session_state.inspector_scroll.is_finite() {
             session_state.inspector_scroll = 0.0;
@@ -107,6 +103,7 @@ impl SessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eternalist_cartography::{World, Zoom};
     use trailgen_core::Coord;
 
     fn support(lon: f64, lat: f64) -> SupportPoint {
@@ -120,20 +117,20 @@ mod tests {
         let alpha = temp.path().join("alpha");
         let beta = temp.path().join("beta");
         let mut session_state = SessionState::load(&path, &alpha);
-        session_state.viewport = Some(Viewport {
-            center: [0.29, 0.37],
-            zoom: 15.5,
-        });
+        session_state.viewport = Some(Camera::new(
+            World::new([0.29, 0.37]).expect("finite test center"),
+            Zoom::new(15.5).expect("representable test zoom"),
+        ));
         session_state.panel_folds.insert("areas".to_owned(), true);
         session_state.trail_coloring = TrailColoring::Terrain;
         session_state.manual_draft = Some(ManualDraft {
             name: "unfinished crossing".to_owned(),
             shape: RouteShape::Open,
             support_points: vec![support(-74.02, 40.71), support(-73.98, 40.72)],
-            viewport: Viewport {
-                center: [0.294, 0.376],
-                zoom: 16.0,
-            },
+            viewport: Camera::new(
+                World::new([0.294, 0.376]).expect("finite test center"),
+                Zoom::new(16.0).expect("representable test zoom"),
+            ),
         });
         session_state.save(&path)?;
         assert_eq!(SessionState::load(&path, &alpha), session_state);
@@ -155,7 +152,7 @@ mod tests {
             name: "irrelevant".to_owned(),
             shape: RouteShape::OutAndBack,
             support_points: vec![support(-74.02, 40.71)],
-            viewport: Viewport::WORLD,
+            viewport: Camera::WORLD,
         });
         session_state.save(&path)?;
 

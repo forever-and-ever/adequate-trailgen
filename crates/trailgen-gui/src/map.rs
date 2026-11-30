@@ -4,13 +4,11 @@ use crate::{
     palette::{ColorCycle, CycleLaw, Span, TRAIL_HIGHLIGHT_HUES},
     trail_map::TrailField,
 };
-use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
-use serde::{Deserialize, Serialize};
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
+use eternalist_cartography::{Camera, Envelope, Frame, World, lon_lat, wrapped_delta};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    f64::consts::PI,
     sync::{Mutex, OnceLock},
-    time::{Duration, Instant},
 };
 pub use trailgen_contract::TrailColoring;
 use trailgen_core::{
@@ -18,10 +16,10 @@ use trailgen_core::{
     TrailStanding, WalkGraph, WayKind, WayRealm,
 };
 
-const TILE_EDGE: f64 = 256.0;
-const CARTOGRAPHIC_SETTLE: Duration = Duration::from_millis(90);
-pub const EARTH_CIRCUMFERENCE_M: f64 = 40_075_016.686;
-const FIT_PADDING: f32 = 44.0;
+pub const ENVELOPE: Envelope = match Envelope::new(1.0, 18.5) {
+    Some(envelope) => envelope,
+    None => unreachable!(),
+};
 
 pub const MAP_GROUND_SRGB: [u8; 3] = [196, 194, 176];
 pub const MAP_GROUND: Color32 =
@@ -30,52 +28,6 @@ pub const ROAD_SRGB: [u8; 3] = [150, 152, 151];
 pub const ROAD_COLOR: Color32 = Color32::from_rgb(ROAD_SRGB[0], ROAD_SRGB[1], ROAD_SRGB[2]);
 pub const INDEX_ISOHYPSE_RADIUS_POINTS: f32 = 0.56;
 pub const SELECTED_TRAIL_COLOR: Color32 = Color32::from_rgb(244, 91, 55);
-
-#[derive(Debug, Default)]
-pub struct ScaleBar {
-    current_m: Option<f64>,
-    born: Option<Instant>,
-    departing: Option<(f64, Instant)>,
-}
-
-impl ScaleBar {
-    pub fn paint(&mut self, painter: &Painter, view: Viewport, rect: Rect) {
-        let latitude = world_to_coord(view.center).lat.to_radians();
-        let meters_per_point = EARTH_CIRCUMFERENCE_M * latitude.cos() / world_pixels(view);
-        let target = pleasant_length(meters_per_point * 105.0);
-        let current = self.current_m.get_or_insert(target);
-        let current_width = *current / meters_per_point;
-        if current.to_bits() != target.to_bits() && !(72.0..=148.0).contains(&current_width) {
-            self.departing = Some((*current, Instant::now()));
-            *current = target;
-            self.born = Some(Instant::now());
-        }
-        let now = Instant::now();
-        if let Some((departing, begun)) = self.departing {
-            let maturity = smooth_transition(now.saturating_duration_since(begun));
-            paint_scale_length(painter, rect, departing, meters_per_point, 1.0 - maturity);
-            if maturity >= 1.0 {
-                self.departing = None;
-            } else {
-                painter.ctx().request_repaint();
-            }
-        }
-        let maturity = self.born.map_or(1.0, |begun| {
-            smooth_transition(now.saturating_duration_since(begun))
-        });
-        paint_scale_length(painter, rect, *current, meters_per_point, maturity);
-        if maturity < 1.0 {
-            painter.ctx().request_repaint();
-        } else {
-            self.born = None;
-        }
-    }
-}
-
-fn smooth_transition(elapsed: Duration) -> f32 {
-    let phase = (elapsed.as_secs_f32() / 0.16).clamp(0.0, 1.0);
-    phase * phase * 2.0_f32.mul_add(-phase, 3.0)
-}
 
 pub fn candidate_color(ordinal: usize, selected: bool) -> Color32 {
     if selected {
@@ -198,240 +150,34 @@ pub const fn coloring_shader_code(coloring: TrailColoring) -> u32 {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-pub struct Viewport {
-    pub center: [f64; 2],
-    pub zoom: f64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct CameraZoom(f64);
-
-impl CameraZoom {
-    #[must_use]
-    pub fn from_viewport(viewport: Viewport) -> Self {
-        assert!(
-            viewport.zoom.is_finite(),
-            "camera zoom must be finite before frame planning"
-        );
-        Self(viewport.zoom)
-    }
-
-    #[must_use]
-    pub const fn get(self) -> f64 {
-        self.0
-    }
-
-    #[must_use]
-    pub fn world_points(self) -> f64 {
-        TILE_EDGE * self.0.exp2()
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MapFramePlan {
-    pub viewport: Viewport,
-    pub rect: Rect,
-    pub zoom: CameraZoom,
-    pub world_points: f64,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct CartographicPlan {
-    pub zoom: CameraZoom,
-    pub epoch: u64,
-    pub moving: bool,
-}
-
-#[derive(Debug)]
-pub struct CartographicClock {
-    observed: Viewport,
-    committed_zoom: CameraZoom,
-    last_motion: Option<Instant>,
-    epoch: u64,
-}
-
-impl CartographicClock {
-    #[must_use]
-    pub fn new(viewport: Viewport) -> Self {
-        Self {
-            observed: viewport,
-            committed_zoom: CameraZoom::from_viewport(viewport),
-            last_motion: None,
-            epoch: 0,
-        }
-    }
-
-    pub fn observe(&mut self, viewport: Viewport, ctx: &egui::Context) -> CartographicPlan {
-        let (plan, repaint_after) = self.resolve(viewport, Instant::now());
-        if let Some(repaint_after) = repaint_after {
-            ctx.request_repaint_after(repaint_after);
-        }
-        plan
-    }
-
-    fn resolve(
-        &mut self,
-        viewport: Viewport,
-        now: Instant,
-    ) -> (CartographicPlan, Option<Duration>) {
-        let changed = viewport != self.observed;
-        if changed {
-            self.observed = viewport;
-            self.last_motion = Some(now);
-        }
-
-        let repaint_after = if let Some(last_motion) = self.last_motion {
-            let quiet = now.saturating_duration_since(last_motion);
-            if quiet >= CARTOGRAPHIC_SETTLE {
-                self.committed_zoom = CameraZoom::from_viewport(viewport);
-                self.epoch = self.epoch.saturating_add(1);
-                self.last_motion = None;
-                None
-            } else {
-                Some(CARTOGRAPHIC_SETTLE.saturating_sub(quiet))
-            }
-        } else {
-            None
-        };
-        (
-            CartographicPlan {
-                zoom: self.committed_zoom,
-                epoch: self.epoch,
-                moving: self.last_motion.is_some(),
-            },
-            repaint_after,
-        )
-    }
-}
-
-impl MapFramePlan {
-    #[must_use]
-    pub fn forge(viewport: Viewport, rect: Rect) -> Self {
-        assert!(rect.is_positive(), "map frame requires a positive viewport");
-        let zoom = CameraZoom::from_viewport(viewport);
-        Self {
-            viewport,
-            rect,
-            zoom,
-            world_points: zoom.world_points(),
-        }
-    }
-
-    #[must_use]
-    pub fn world_bounds(self) -> [f64; 4] {
-        let half = self.rect.size() * 0.5;
-        [
-            self.viewport.center[0] - f64::from(half.x) / self.world_points,
-            self.viewport.center[1] - f64::from(half.y) / self.world_points,
-            self.viewport.center[0] + f64::from(half.x) / self.world_points,
-            self.viewport.center[1] + f64::from(half.y) / self.world_points,
-        ]
-    }
-}
-
-impl Viewport {
-    pub const MIN_ZOOM: f64 = 1.0;
-    pub const MAX_ZOOM: f64 = 18.5;
-    pub const WORLD: Self = Self {
-        center: [0.5, 0.5],
-        zoom: 2.0,
-    };
-
-    pub fn normalize(&mut self) {
-        self.center[0] = self.center[0].rem_euclid(1.0);
-        self.center[1] = self.center[1].clamp(0.0, 1.0);
-        self.zoom = self.zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
-    }
-
-    pub fn preserve_visible_extent(mut self, prior: Rect, next: Rect) -> Self {
-        if !prior.is_positive() || !next.is_positive() {
-            return self;
-        }
-        let contraction = (next.width() / prior.width())
-            .min(next.height() / prior.height())
-            .min(1.0);
-        if contraction.is_normal() {
-            self.zoom =
-                (self.zoom + f64::from(contraction).log2()).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
-        }
-        self
-    }
-
-    pub fn fit_graph(graph: &WalkGraph, rect: Rect) -> Self {
-        fit_coords(graph.vertices.iter().map(|vertex| vertex.coord), rect)
-    }
-
-    pub fn fit_route(graph: &WalkGraph, route: &Route, rect: Rect) -> Self {
-        fit_coords(route.geometry(graph).points.into_iter(), rect)
-    }
-
-    pub fn fit_saved(trail: &SavedTrail, rect: Rect) -> Self {
-        fit_coords(trail.geometry().points.into_iter(), rect)
-    }
-}
-
-pub fn world_pixels(view: Viewport) -> f64 {
-    CameraZoom::from_viewport(view).world_points()
-}
-
-#[must_use]
-pub fn meters_per_point(view: Viewport) -> f64 {
-    let latitude = world_to_coord(view.center).lat.to_radians();
-    EARTH_CIRCUMFERENCE_M * latitude.cos() / world_pixels(view)
-}
-
-pub fn world_at(view: Viewport, rect: Rect, point: Pos2) -> [f64; 2] {
-    let scale = world_pixels(view);
-    [
-        view.center[0] + f64::from(point.x - rect.center().x) / scale,
-        view.center[1] + f64::from(point.y - rect.center().y) / scale,
-    ]
-}
-
-pub fn screen_at(view: Viewport, rect: Rect, world: [f64; 2]) -> Pos2 {
-    let scale = world_pixels(view);
-    rect.center()
-        + vec2(
-            ((wrapped_delta(world[0], view.center[0])) * scale) as f32,
-            ((world[1] - view.center[1]) * scale) as f32,
-        )
-}
-
-pub fn coord_at(view: Viewport, rect: Rect, point: Pos2) -> Coord {
-    world_to_coord(world_at(view, rect, point))
+pub fn project_world(coord: Coord) -> World {
+    World::from_lon_lat(coord.lon, coord.lat).expect("trail coordinate must be finite")
 }
 
 pub fn world_from_coord(coord: Coord) -> [f64; 2] {
-    let x = (coord.lon + 180.0) / 360.0;
-    let latitude = coord.lat.clamp(-85.051_128_78, 85.051_128_78).to_radians();
-    let y = (1.0 - latitude.tan().asinh() / PI) * 0.5;
-    [x, y]
+    project_world(coord).xy()
 }
 
-pub fn world_to_coord(world: [f64; 2]) -> Coord {
-    let lon = world[0].mul_add(360.0, -180.0);
-    let lat = (PI * 2.0_f64.mul_add(-world[1], 1.0))
-        .sinh()
-        .atan()
-        .to_degrees();
+pub fn coord_at(frame: Frame, point: Pos2) -> Coord {
+    let [lon, lat] = lon_lat(frame.world_at_raw(point));
     Coord::new(lon, lat)
 }
 
+pub fn fit_coords(coords: impl IntoIterator<Item = Coord>, rect: Rect) -> Camera {
+    Camera::fit(coords.into_iter().map(project_world), rect, ENVELOPE)
+}
+
 pub fn navigate_with(
-    view: &mut Viewport,
+    camera: &mut Camera,
     ui: &egui::Ui,
     response: &egui::Response,
     rect: Rect,
     pan: bool,
     zoom: bool,
 ) -> bool {
-    let before = *view;
+    let before = *camera;
     if pan && response.dragged_by(egui::PointerButton::Primary) {
-        let delta = ui.input(|input| input.pointer.delta());
-        let scale = world_pixels(*view);
-        view.center[0] -= f64::from(delta.x) / scale;
-        view.center[1] -= f64::from(delta.y) / scale;
+        *camera = camera.pan(ui.input(|input| input.pointer.delta()));
     }
     if zoom && response.hovered() {
         let (scroll, pointer) = ui.input(|input| {
@@ -441,17 +187,10 @@ pub fn navigate_with(
             )
         });
         if scroll.abs() > f32::EPSILON {
-            let anchor = world_at(*view, rect, pointer);
-            view.zoom = f64::from(scroll)
-                .mul_add(0.008, view.zoom)
-                .clamp(Viewport::MIN_ZOOM, Viewport::MAX_ZOOM);
-            let scale = world_pixels(*view);
-            view.center[0] = anchor[0] - f64::from(pointer.x - rect.center().x) / scale;
-            view.center[1] = anchor[1] - f64::from(pointer.y - rect.center().y) / scale;
+            *camera = camera.wheel(rect, pointer, scroll, ENVELOPE);
         }
     }
-    view.normalize();
-    *view != before
+    *camera != before
 }
 
 pub struct Atlas {
@@ -676,12 +415,7 @@ impl Atlas {
         answer
     }
 
-    pub fn paint_network(
-        &mut self,
-        painter: &Painter,
-        frame: MapFramePlan,
-        coloring: TrailColoring,
-    ) {
+    pub fn paint_network(&mut self, painter: &Painter, frame: Frame, coloring: TrailColoring) {
         self.sidewalks.paint_colored(painter, frame, coloring);
         self.crossing_diagnostics
             .paint_colored(painter, frame, coloring);
@@ -764,17 +498,11 @@ impl RouteOverlay {
         }
     }
 
-    pub fn paint(&mut self, painter: &Painter, frame: MapFramePlan, coloring: TrailColoring) {
+    pub fn paint(&mut self, painter: &Painter, frame: Frame, coloring: TrailColoring) {
         self.field.paint_colored(painter, frame, coloring);
     }
 
-    pub fn paint_hued(
-        &mut self,
-        painter: &Painter,
-        frame: MapFramePlan,
-        hue: Color32,
-        opacity: f32,
-    ) {
+    pub fn paint_hued(&mut self, painter: &Painter, frame: Frame, hue: Color32, opacity: f32) {
         self.field.paint_hued(painter, frame, hue, opacity);
     }
 }
@@ -1030,7 +758,7 @@ pub fn paint_route(
     painter: &Painter,
     graph: &WalkGraph,
     route: &Route,
-    view: Viewport,
+    view: Camera,
     rect: Rect,
     color: Color32,
     coloring: TrailColoring,
@@ -1052,7 +780,10 @@ pub fn paint_route(
                 length_world: world_polyline_length(&world),
                 points: world
                     .into_iter()
-                    .map(|world| screen_at(view, rect, world))
+                    .map(|world| {
+                        Frame::new(view, rect)
+                            .screen_at(World::new(world).expect("finite route geometry"))
+                    })
                     .collect(),
                 color: trail_hue(
                     coloring,
@@ -1084,7 +815,7 @@ pub fn paint_edict(
     graph: &WalkGraph,
     edge: EdgeId,
     disposition: EdgeDisposition,
-    view: Viewport,
+    view: Camera,
     rect: Rect,
 ) {
     if disposition == EdgeDisposition::Free {
@@ -1095,8 +826,8 @@ pub fn paint_edict(
         .points
         .iter()
         .copied()
-        .map(world_from_coord)
-        .map(|world| screen_at(view, rect, world))
+        .map(project_world)
+        .map(|world| Frame::new(view, rect).screen_at(world))
         .collect::<Vec<_>>();
     let Some(anchor) = polyline_midpoint(&points) else {
         return;
@@ -1167,11 +898,11 @@ fn annex_selected_stroke(strokes: &mut Vec<SelectedStroke>, stroke: SelectedStro
     }
 }
 
-fn paint_selected_strokes(painter: &Painter, strokes: &[SelectedStroke], view: Viewport) {
+fn paint_selected_strokes(painter: &Painter, strokes: &[SelectedStroke], view: Camera) {
     let width = TrailSalience::Selected.width();
     let core_width = trail_core_width(width);
-    let scale = world_pixels(view);
-    let lattice = cadence::WorldLevel::at_zoom(view.zoom);
+    let scale = view.zoom.world_points();
+    let lattice = cadence::WorldLevel::at_zoom(view.zoom.get());
     let cells_per_world = lattice.cells_per_world();
     let cell_points = (scale / cells_per_world) as f32;
     let mut datum_world = 0.0;
@@ -1439,42 +1170,11 @@ fn surface_has_any(surface: Option<&str>, needles: &[&str]) -> bool {
     })
 }
 
-pub fn paint_start(painter: &Painter, trailhead: Coord, view: Viewport, rect: Rect, seized: bool) {
-    let anchor = screen_at(view, rect, world_from_coord(trailhead));
+pub fn paint_start(painter: &Painter, trailhead: Coord, view: Camera, rect: Rect, seized: bool) {
+    let anchor = Frame::new(view, rect).screen_at(project_world(trailhead));
     chrome::ForgePin::new(anchor)
         .size(chrome::MechanismSize::Medium)
         .paint(painter, seized);
-}
-
-fn paint_scale_length(
-    painter: &Painter,
-    rect: Rect,
-    meters: f64,
-    meters_per_point: f64,
-    maturity: f32,
-) {
-    let width = (meters / meters_per_point) as f32;
-    let origin = pos2(rect.left() + 18.0, rect.bottom() - 19.0);
-    let ink = Color32::from_rgb(238, 232, 216).gamma_multiply(maturity);
-    let stroke = Stroke::new(2.0_f32, ink);
-    painter.line_segment([origin, origin + vec2(width, 0.0)], stroke);
-    painter.line_segment([origin - vec2(0.0, 4.0), origin + vec2(0.0, 4.0)], stroke);
-    painter.line_segment(
-        [origin + vec2(width, -4.0), origin + vec2(width, 4.0)],
-        stroke,
-    );
-    let label = if meters >= 1_000.0 {
-        format!("{:.1} km", meters / 1_000.0)
-    } else {
-        format!("{meters:.0} m")
-    };
-    painter.text(
-        origin + vec2(width * 0.5, -5.0),
-        egui::Align2::CENTER_BOTTOM,
-        label,
-        chrome::spatial_font(painter.ctx(), 11.0, egui::FontFamily::Monospace),
-        ink,
-    );
 }
 
 pub const fn formality_color(informal: bool, salience: TrailSalience) -> Color32 {
@@ -1583,36 +1283,6 @@ pub fn frailest_standing(
     })
 }
 
-pub fn fit_coords(coords: impl Iterator<Item = Coord>, rect: Rect) -> Viewport {
-    let mut worlds = coords.map(world_from_coord);
-    let Some(first) = worlds.next() else {
-        return Viewport {
-            center: [0.5, 0.5],
-            zoom: 2.0,
-        };
-    };
-    let bounds = worlds.fold([first[0], first[1], first[0], first[1]], |mut b, p| {
-        b[0] = b[0].min(p[0]);
-        b[1] = b[1].min(p[1]);
-        b[2] = b[2].max(p[0]);
-        b[3] = b[3].max(p[1]);
-        b
-    });
-    let available = (rect.size() - Vec2::splat(FIT_PADDING * 2.0)).max(Vec2::splat(32.0));
-    let span_x = (bounds[2] - bounds[0]).max(1.0e-9);
-    let span_y = (bounds[3] - bounds[1]).max(1.0e-9);
-    let pixels_per_world = (f64::from(available.x) / span_x).min(f64::from(available.y) / span_y);
-    let mut view = Viewport {
-        center: [
-            f64::midpoint(bounds[0], bounds[2]),
-            f64::midpoint(bounds[1], bounds[3]),
-        ],
-        zoom: (pixels_per_world / TILE_EDGE).log2(),
-    };
-    view.normalize();
-    view
-}
-
 fn world_polyline_length(points: &[[f64; 2]]) -> f64 {
     points
         .windows(2)
@@ -1626,31 +1296,6 @@ fn world_polyline_length(points: &[[f64; 2]]) -> f64 {
 
 fn same_world(left: [f64; 2], right: [f64; 2]) -> bool {
     (left[0] - right[0]).abs() <= 1.0e-12 && (left[1] - right[1]).abs() <= 1.0e-12
-}
-
-fn wrapped_delta(x: f64, center: f64) -> f64 {
-    let delta = x - center;
-    if delta > 0.5 {
-        delta - 1.0
-    } else if delta < -0.5 {
-        delta + 1.0
-    } else {
-        delta
-    }
-}
-
-fn pleasant_length(target: f64) -> f64 {
-    let exponent = target.max(1.0).log10().floor();
-    let magnitude = 10_f64.powf(exponent);
-    let unit = target / magnitude;
-    let step = if unit >= 5.0 {
-        5.0
-    } else if unit >= 2.0 {
-        2.0
-    } else {
-        1.0
-    };
-    step * magnitude
 }
 
 #[cfg(test)]
@@ -1673,32 +1318,6 @@ mod tests {
             },
             score: 0.0,
         }
-    }
-
-    #[test]
-    fn mercator_round_trip_is_tight() {
-        let coord = Coord::new(-74.102, 41.221);
-        let round_trip = world_to_coord(world_from_coord(coord));
-        assert!((round_trip.lon - coord.lon).abs() < 1.0e-10);
-        assert!((round_trip.lat - coord.lat).abs() < 1.0e-10);
-    }
-
-    #[test]
-    fn panel_contraction_preserves_the_entire_prior_geographic_extent() {
-        let viewport = Viewport {
-            center: [0.5, 0.5],
-            zoom: 12.0,
-        };
-        let prior = Rect::from_min_size(Pos2::ZERO, vec2(1_000.0, 800.0));
-        let contracted = Rect::from_min_size(Pos2::ZERO, vec2(1_000.0, 600.0));
-        let preserved = viewport.preserve_visible_extent(prior, contracted);
-
-        assert!((world_pixels(preserved) / world_pixels(viewport) - 0.75).abs() < 1.0e-12);
-        assert_eq!(
-            preserved.preserve_visible_extent(contracted, prior),
-            preserved,
-            "panel removal must reveal more map rather than crop the retained extent"
-        );
     }
 
     #[test]

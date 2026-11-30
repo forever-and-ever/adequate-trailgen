@@ -1,14 +1,14 @@
 use crate::{
-    basemap::{self, TileKey},
     cadence::WorldLevel,
     map::{
-        CadenceLineage, MapFramePlan, TrailClass, TrailColoring, TrailMark, TrailSalience,
-        WorldEdge, coloring_shader_code, formality_color, terrain_color, trail_core_width,
+        CadenceLineage, TrailClass, TrailColoring, TrailMark, TrailSalience, WorldEdge,
+        coloring_shader_code, formality_color, terrain_color, trail_core_width,
     },
 };
 use bytemuck::{Pod, Zeroable};
 use egui::{Color32, Painter};
 use eternalist_apps::egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
+use eternalist_cartography::{Frame, PROJECTION_WGSL, TileKey, join_normal};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
@@ -235,22 +235,11 @@ impl TrailField {
         }
     }
 
-    pub fn paint_colored(
-        &mut self,
-        painter: &Painter,
-        frame: MapFramePlan,
-        coloring: TrailColoring,
-    ) {
+    pub fn paint_colored(&mut self, painter: &Painter, frame: Frame, coloring: TrailColoring) {
         self.paint(painter, frame, coloring, None, 1.0);
     }
 
-    pub fn paint_hued(
-        &mut self,
-        painter: &Painter,
-        frame: MapFramePlan,
-        hue: Color32,
-        opacity: f32,
-    ) {
+    pub fn paint_hued(&mut self, painter: &Painter, frame: Frame, hue: Color32, opacity: f32) {
         self.paint(
             painter,
             frame,
@@ -263,14 +252,14 @@ impl TrailField {
     fn paint(
         &mut self,
         painter: &Painter,
-        frame: MapFramePlan,
+        frame: Frame,
         coloring: TrailColoring,
         hue: Option<Color32>,
         opacity: f32,
     ) {
         let Some(band) = DetailBand::resolve(
             self.visibility.as_ref().map(|visibility| visibility.band),
-            frame.zoom.get(),
+            frame.camera.zoom.get(),
             self.dialect.disclosure[0],
         ) else {
             return;
@@ -306,9 +295,13 @@ impl TrailField {
             return;
         }
         let tiles = Arc::clone(&visibility.tiles);
-        let cadence = WorldLevel::resolve(self.cadence, frame.zoom.get(), DETAIL_HYSTERESIS_ZOOM);
+        let cadence = WorldLevel::resolve(
+            self.cadence,
+            frame.camera.zoom.get(),
+            DETAIL_HYSTERESIS_ZOOM,
+        );
         self.cadence = Some(cadence);
-        let world_points = frame.world_points as f32;
+        let world_points = frame.world_points() as f32;
         let now = Instant::now();
         let transition = self.transition.as_ref().map(|transition| {
             let elapsed = now.saturating_duration_since(transition.begun);
@@ -352,11 +345,11 @@ impl TrailField {
                 laws: Arc::clone(&self.laws),
                 layers: layers.into(),
                 repaint: painter.ctx().clone(),
-                center_world: frame.viewport.center,
+                center_world: frame.camera.center.xy(),
                 viewport: frame.rect,
                 world_points,
                 viewport_points: [frame.rect.width(), frame.rect.height()],
-                view_zoom: frame.zoom.get() as f32,
+                view_zoom: frame.camera.zoom.get() as f32,
                 cadence_cells_per_world: cadence.cells_per_world() as f32,
                 dialect: self.dialect,
                 coloring: self.dialect.coloring(coloring),
@@ -717,7 +710,7 @@ impl TrailMeshBuilder {
 }
 
 fn ribbon_extrusions(points: &[[f32; 2]], slot: usize, salience: TrailSalience) -> [[f32; 2]; 2] {
-    let mut join = basemap::join_normal(points, slot);
+    let mut join = join_normal(points, slot);
     if salience == TrailSalience::Selected {
         let reach = join[0].hypot(join[1]);
         if reach > SELECTED_MITER_LIMIT {
@@ -900,7 +893,7 @@ fn cadence_laws(edges: &[WorldEdge]) -> (Vec<u32>, Vec<CadenceDatum>) {
 }
 
 fn visible_keys(
-    frame: MapFramePlan,
+    frame: Frame,
     tiles: &HashMap<TileKey, Arc<TrailTile>>,
     tile_zoom: u8,
 ) -> Vec<TileKey> {
@@ -1660,7 +1653,7 @@ impl TrailMapGpu {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("trail-map"),
-            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{PROJECTION_WGSL}{WGSL}").into()),
         });
         let pipeline = trail_pipeline(device, format, &pipeline_layout, &shader);
         let comparison = UnionCompositor::forge(device, format, &pipeline_layout, &shader);
@@ -2301,11 +2294,10 @@ fn clip_at(
     wrap: u32,
 ) -> vec2f {
     let origin_delta = (origin_high - u.center_high) + (origin_low - u.center_low);
-    var delta = origin_delta + local * tile_span;
-    delta.x -= round(origin_delta.x + tile_span * 0.5);
-    delta.x += f32(wrap) - f32(u.wrap_radius);
-    let points = delta * u.world_points;
-    return vec2f(points.x * 2.0 / u.viewport.x, -points.y * 2.0 / u.viewport.y);
+    let points = mercator_tile_points(
+        local, origin_delta, tile_span, wrap, u.wrap_radius, u.world_points,
+    );
+    return mercator_clip(points, u.viewport).xy;
 }
 
 @vertex

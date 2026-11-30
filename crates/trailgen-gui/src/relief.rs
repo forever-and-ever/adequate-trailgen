@@ -1,16 +1,17 @@
-use crate::{
-    annotation,
-    basemap::{self, Mesh, StrokePoint, TileKey, VectorTile},
-    map::{self, CartographicPlan, MapFramePlan},
-    persistence,
-    vector_map::{GeometryPass, VectorCorpus, VectorGap, VectorLayer, VectorPaint, VectorPatch},
-};
+use crate::{map, persistence};
 use anyhow::{Context as _, Result, ensure};
 use crossbeam_channel::{Receiver, bounded};
 #[cfg(test)]
 use egui::Rect;
 use egui::{Color32, Painter};
-use eternalist_apps::NativeWake;
+use eternalist_apps::{NativeWake, egui_wgpu::Callback};
+use eternalist_cartography::{
+    APPARITION_SPAN, Corpus, Frame, GeometryPass, Mesh, StrokePoint, TileKey, VectorGap,
+    VectorLayer, VectorPaint, VectorPatch, VectorTile, Zoom, annotation::LineLabel, join_normal,
+    same_point,
+};
+#[cfg(test)]
+use eternalist_cartography::{Camera, World};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -59,7 +60,7 @@ const RELIEF_LAWS: [ReliefLaw; 4] = [
 ];
 
 pub struct Relief {
-    corpus: VectorCorpus,
+    corpus: Corpus,
     field: Arc<Field>,
     revision: u64,
     visibility: Option<ReliefVisibility>,
@@ -70,7 +71,7 @@ pub struct Relief {
 
 #[derive(Clone)]
 struct ReliefVisibility {
-    frame: MapFramePlan,
+    frame: Frame,
     detail: u8,
     patches: Arc<[VectorPatch]>,
 }
@@ -173,7 +174,7 @@ impl Relief {
     pub fn raise(ctx: &egui::Context, root: &Path) -> Result<Self> {
         let (events, worker) = spawn_forge(ctx, root)?;
         Ok(Self {
-            corpus: VectorCorpus::mint(),
+            corpus: Corpus::mint(),
             field: Arc::new(Field::default()),
             revision: 0,
             visibility: None,
@@ -195,7 +196,7 @@ impl Relief {
         if let Ok(event) = self.events.try_recv() {
             match event {
                 Ok(field) => {
-                    self.corpus = VectorCorpus::mint();
+                    self.corpus = Corpus::mint();
                     self.field = Arc::new(field);
                     self.revision = self.revision.saturating_add(1);
                     self.visibility = None;
@@ -217,10 +218,10 @@ impl Relief {
         self.worker.is_finished() && self.events.is_empty() && self.transition.is_none()
     }
 
-    pub fn paint(&mut self, painter: &Painter, frame: MapFramePlan, gaps: Arc<[VectorGap]>) {
+    pub fn paint(&mut self, painter: &Painter, frame: Frame, gaps: Arc<[VectorGap]>) {
         let Some((detail, _law)) = ReliefLaw::resolve(
             self.visibility.as_ref().map(|visibility| visibility.detail),
-            frame.zoom.get(),
+            frame.camera.zoom.get(),
         ) else {
             return;
         };
@@ -298,31 +299,27 @@ impl Relief {
         if patches.is_empty() {
             return;
         }
-        painter.add(eternalist_apps::egui_wgpu::Callback::new_paint_callback(
+        painter.add(Callback::new_paint_callback(
             frame.rect,
             VectorPaint {
-                layer: VectorLayer::Relief,
+                layer: VectorLayer::Interrupted,
                 corpus: self.corpus,
                 geometry: GeometryPass::Strokes,
                 gaps,
                 patches: patches.into(),
                 prewarm: Arc::from([]),
                 repaint: painter.ctx().clone(),
-                center_world: frame.viewport.center,
-                world_points: frame.world_points as f32,
-                viewport_points: [frame.rect.width(), frame.rect.height()],
-                view_zoom: frame.zoom.get() as f32,
-                apparition_span: basemap::APPARITION_SPAN,
+                frame,
+                settled: false,
+                outlined: false,
+                view_zoom: frame.camera.zoom.get() as f32,
+                apparition_span: APPARITION_SPAN,
             },
         ));
     }
 
-    pub fn annotations(
-        &self,
-        frame: MapFramePlan,
-        cartography: CartographicPlan,
-    ) -> Vec<annotation::LineLabel<'_>> {
-        if cartography.zoom.get() < 12.25 {
+    pub fn annotations(&self, frame: Frame, settled_zoom: Zoom) -> Vec<LineLabel<'_>> {
+        if settled_zoom.get() < 12.25 {
             return Vec::new();
         }
         let visible = frame.world_bounds();
@@ -332,7 +329,7 @@ impl Relief {
             .filter(|isohypse| intersects(visible, isohypse.bounds))
             .filter_map(|isohypse| {
                 let label = isohypse.label.as_deref()?;
-                Some(annotation::LineLabel {
+                Some(LineLabel {
                     path: &isohypse.points,
                     text: label,
                     rank: 1_100,
@@ -365,7 +362,7 @@ fn spawn_forge(
     Ok((events, worker))
 }
 
-fn relief_patches(field: &Field, detail: u8, frame: MapFramePlan) -> Arc<[VectorPatch]> {
+fn relief_patches(field: &Field, detail: u8, frame: Frame) -> Arc<[VectorPatch]> {
     field.tiles.get(usize::from(detail)).map_or_else(
         || Arc::from([]),
         |tiles| visible_tiles(tiles, frame, detail),
@@ -377,8 +374,8 @@ fn smooth_transition(phase: f32) -> f32 {
     phase * phase * 2.0_f32.mul_add(-phase, 3.0)
 }
 
-fn visible_tiles(tiles: &[Arc<VectorTile>], frame: MapFramePlan, detail: u8) -> Arc<[VectorPatch]> {
-    let expansion = 2.0 / frame.world_points;
+fn visible_tiles(tiles: &[Arc<VectorTile>], frame: Frame, detail: u8) -> Arc<[VectorPatch]> {
+    let expansion = 2.0 / frame.world_points();
     let mut bounds = frame.world_bounds();
     bounds[0] -= expansion;
     bounds[1] -= expansion;
@@ -928,10 +925,7 @@ fn raise_tiles(isohypses: &[Isohypse], law: ReliefLaw) -> Arc<[Arc<VectorTile>]>
                 world[0].mul_add(scale, -f64::from(isohypse.key.x)) as f32,
                 world[1].mul_add(scale, -f64::from(isohypse.key.y)) as f32,
             ];
-            if points
-                .last()
-                .is_none_or(|prior| !basemap::same_point(*prior, point))
-            {
+            if points.last().is_none_or(|prior| !same_point(*prior, point)) {
                 points.push(point);
             }
         }
@@ -951,7 +945,7 @@ fn raise_tiles(isohypses: &[Isohypse], law: ReliefLaw) -> Arc<[Arc<VectorTile>]>
             ([84, 73, 57, 31], 0.31, 11.75)
         };
         for (slot, point) in points.iter().copied().enumerate() {
-            let extrusion = basemap::join_normal(&points, slot);
+            let extrusion = join_normal(&points, slot);
             mesh.vertices.extend([
                 StrokePoint {
                     local: point,
@@ -995,6 +989,7 @@ fn raise_tiles(isohypses: &[Isohypse], law: ReliefLaw) -> Arc<[Arc<VectorTile>]>
                     vertices: mesh.vertices.into(),
                     indices: mesh.indices.into(),
                 },
+                material_mask: Arc::from([]),
                 labels: Arc::from([]),
                 line_labels: Arc::from([]),
             })
@@ -1216,17 +1211,18 @@ mod tests {
                     vertices: Arc::from([]),
                     indices: Arc::from([]),
                 },
+                material_mask: Arc::from([]),
                 labels: Arc::from([]),
                 line_labels: Arc::from([]),
             })
         };
         let tiles = [tile(1_203), tile(1_204), tile(1_205)];
-        let viewport = map::Viewport {
-            center: [(1_204.5) / 4_096.0, (1_532.5) / 4_096.0],
-            zoom: 18.0,
-        };
+        let viewport = Camera::new(
+            World::new([1_204.5 / 4_096.0, 1_532.5 / 4_096.0]).expect("finite test center"),
+            Zoom::new(18.0).expect("representable test zoom"),
+        );
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1_120.0, 610.0));
-        let visible = visible_tiles(&tiles, MapFramePlan::forge(viewport, rect), 0);
+        let visible = visible_tiles(&tiles, Frame::new(viewport, rect), 0);
         assert_eq!(
             visible
                 .iter()
@@ -1237,9 +1233,10 @@ mod tests {
 
         let seam = visible_tiles(
             &tiles,
-            MapFramePlan::forge(
-                map::Viewport {
-                    center: [1_205.0 / 4_096.0, viewport.center[1]],
+            Frame::new(
+                Camera {
+                    center: World::new([1_205.0 / 4_096.0, viewport.center.xy()[1]])
+                        .expect("finite test center"),
                     ..viewport
                 },
                 rect,

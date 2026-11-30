@@ -12,10 +12,8 @@ macro_rules! product_phase {
     }};
 }
 
-mod annotation;
 mod app;
 mod application_paths;
-mod basemap;
 mod cadence;
 mod chrome;
 mod civic_area;
@@ -29,7 +27,9 @@ mod lexicon;
 mod library;
 mod live_area;
 mod map;
+mod map_source;
 mod palette;
+mod parking;
 mod persistence;
 mod portfolio;
 mod profile;
@@ -39,10 +39,9 @@ mod readout;
 mod relief;
 mod search_boundary;
 mod session_state;
+mod sheet;
 mod trail_data;
 mod trail_map;
-mod vector_field;
-mod vector_map;
 mod witness;
 
 use anyhow::Result;
