@@ -355,7 +355,9 @@ fn exercise_map_area_lifecycle(harness: &Harness<'_>) -> Result<()> {
             & shows::view(View::Browse)
             & shows::library(1)
             & shows::areas(1)
-            & shows::basemap_tiles_at_least(1),
+            & shows::basemap_tiles_at_least(1)
+            // A fallback draws the same fixture pattern at a different scale.
+            & shows::painted(),
     )?;
     let map = settled
         .anchor(&Target::Map.to_string())
