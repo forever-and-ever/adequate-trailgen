@@ -17,7 +17,7 @@ pub fn project(
     offline: bool,
 ) -> Result<Supply> {
     if !regions.is_empty() {
-        return managed(root, regions, offline);
+        return for_regions(root, regions, offline);
     }
     if let Some(supply) = archive_override() {
         return Ok(supply);
@@ -35,7 +35,7 @@ pub fn project(
     layered(path, vec![region], MAX_SOURCE_ZOOM)
 }
 
-pub fn managed(root: &Path, bounds: &[GeoBounds], offline: bool) -> Result<Supply> {
+pub fn for_regions(root: &Path, bounds: &[GeoBounds], offline: bool) -> Result<Supply> {
     if let Some(supply) = archive_override() {
         return Ok(supply);
     }

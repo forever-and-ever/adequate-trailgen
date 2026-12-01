@@ -1073,7 +1073,7 @@ fn region_vector_source(
     if bounds.is_empty() {
         return Ok(None);
     }
-    map_source::managed(root, &bounds, offline).map(Some)
+    map_source::for_regions(root, &bounds, offline).map(Some)
 }
 
 fn resurrect_workbench(
