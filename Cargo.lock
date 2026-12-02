@@ -1053,9 +1053,9 @@ checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
 name = "eternalist-apps"
-version = "0.15.0"
+version = "0.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13f39341d695ffd1aa54db51601360c4de0c423047748c570e353bafbb1dddf"
+checksum = "21c30efc5c44307eb740babbe219229c1f9707c4a676acdec3d20e2056afb108"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1067,15 +1067,18 @@ dependencies = [
  "egui-tester-witness",
  "egui-wgpu",
  "egui-winit",
+ "getrandom 0.4.3",
  "jni",
  "ndk",
  "nix",
  "png",
  "pollster 1.0.1",
+ "rustix 1.1.6",
  "serde",
  "serde_ignored",
  "serde_json",
  "sha2",
+ "tokio",
  "toml",
  "toml_edit",
  "tracing",
@@ -1083,7 +1086,10 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "ureq",
+ "wayland-client",
+ "wayland-protocols",
  "wgpu",
+ "windows-sys 0.61.2",
  "winit",
  "x11rb 0.14.0",
 ]
@@ -4042,7 +4048,19 @@ dependencies = [
  "mio",
  "pin-project-lite",
  "socket2",
+ "tokio-macros",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tokio-macros"
+version = "2.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.5",
 ]
 
 [[package]]
