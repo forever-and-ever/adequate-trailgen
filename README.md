@@ -66,7 +66,14 @@ trailgen saved PROJECT
 trailgen export PROJECT --trail NAME_OR_ID --output route.gpx
 ```
 
-Bare `trailgen` and `trailgen gui` launch the same native workbench. `saved` prints durable Library identities and names. `export` invokes the same saved-trail GPX writer as the `➚` control; it does not regenerate, reinterpret, or select transient candidates. New shell commands belong here only when a concrete debugging need appears and shared product logic already owns the operation.
+Bare `trailgen` and `trailgen gui` launch the same native workbench. If it is
+already running, another launch brings the existing window forward without
+changing projects. `saved` and `export` work independently of the window.
+`saved` prints durable Library identities and names. `export` invokes the
+same saved-trail GPX writer as the `➚` control; it does not regenerate,
+reinterpret, or select transient candidates. New shell commands belong here
+only when a concrete debugging need appears and shared product logic already
+owns the operation.
 
 ## Verification
 

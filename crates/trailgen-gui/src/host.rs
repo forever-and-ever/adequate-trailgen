@@ -33,6 +33,7 @@ impl NativeApp for Workbench {
     const RELEASE: &'static str = env!("CARGO_PKG_VERSION");
     const WINDOW: WindowSpec = WindowSpec::new("trailgen · trail workbench", [1_440.0, 920.0]);
     const CRASH_REPORTS: bool = true;
+    const SINGLE_INSTANCE: bool = true;
 
     fn window_title(&self) -> String {
         Self::window_title(self)

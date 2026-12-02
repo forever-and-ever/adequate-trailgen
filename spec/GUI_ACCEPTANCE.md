@@ -117,10 +117,12 @@ instrumentation multiplier may dilate a production threshold.
 
 `scripts/test-gui` first builds the ordinary uninstrumented release binary and
 the acceptance driver, then proves that the product launches to nontrivial
-pixels. It next builds the observational feature and runs each story
-independently, so one failure has a named scenario and bounded residue. The
-host-performance story runs last, after all compilation and deterministic
-software-graphics stories, so build load cannot counterfeit product frame
+pixels, a second launch exits quietly with the original window still the only
+Trailgen window, and `saved` runs while that window is open. It next builds the
+observational feature and runs each story independently, so one failure has a
+named scenario and bounded residue. The host-performance story runs last,
+after all compilation and deterministic software-graphics stories, so build
+load cannot counterfeit product frame
 cost.
 
 ```console

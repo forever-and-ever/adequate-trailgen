@@ -6,10 +6,10 @@ mod refine;
 
 use std::time::Duration;
 
-use egui_tester::{Backend, Frame, Result, WindowQuery};
+use egui_tester::{AppCommand, Backend, Frame, Result, WindowQuery};
 
 use crate::{
-    harness::{DataMode, Harness, RunClass, TITLE_FRAGMENT, demand},
+    harness::{DataMode, Harness, RunClass, TITLE_FRAGMENT, demand, read_json},
     observation::{Observation, View, Workspace},
 };
 
@@ -40,7 +40,49 @@ fn smoke_x11(harness: &Harness<'_>) -> Result<()> {
         visible(&frame),
         "uninstrumented Trailgen rendered only black pixels",
     )?;
+    let secondary = harness.launch_uninstrumented_smoke()?;
+    let exit = secondary.wait(Duration::from_secs(5))?;
+    demand(
+        exit.success() && exit.stdout.is_empty() && exit.stderr.is_empty(),
+        format!("second Trailgen launch did not exit quietly: {exit:#?}"),
+    )?;
+    secondary.terminate()?;
+
+    list_saved_without_window(harness)?;
+    let windows = harness
+        .testbed
+        .x11()?
+        .find_windows(&WindowQuery::title_contains(TITLE_FRAGMENT))?;
+    demand(
+        matches!(windows.as_slice(), [window] if window.id() == session.window().id()),
+        format!("expected only the original Trailgen window, found {windows:?}"),
+    )?;
+    if let Some(artifacts) = harness.artifacts {
+        session
+            .capture()?
+            .save_png(artifacts.join("smoke-reopened.png"))?;
+    }
+    println!("Trailgen acknowledged relaunch without a second window; saved ran independently");
     app.terminate()
+}
+
+fn list_saved_without_window(harness: &Harness<'_>) -> Result<()> {
+    let _project = harness
+        .testbed
+        .write_private("cli/trailgen.toml", "name = 'CLI'\n")?;
+    let cli = harness.testbed.launch(
+        AppCommand::new(harness.binary)
+            .args(["saved", "/test/cli"])
+            .runtime(Duration::from_secs(5)),
+    )?;
+    let exit = cli.wait(Duration::from_secs(5))?;
+    demand(exit.success(), format!("Trailgen saved failed: {exit:#?}"))?;
+    let library = read_json(harness.testbed, "cli/library/index.json")?;
+    demand(
+        library["trails"].as_array().is_some_and(Vec::is_empty),
+        "Trailgen saved did not initialize the empty project library",
+    )?;
+    cli.terminate()
 }
 
 fn smoke_wayland(harness: &Harness<'_>) -> Result<()> {
