@@ -103,6 +103,15 @@ GeoJSON and CSV are explicit debug exports, not synchronized replicas. Cache
 schemas may break and old instances may be discarded. Projects, saved trails,
 search recipes, and names are user data and must migrate coherently.
 
+The receipt in `cache/trails.json` commits one corpus. Its `schema` names the
+recipe revision, not just the JSON layout. The recipe, configured graph law,
+area, providers and inputs determine reuse. A startup hint chooses the shell;
+the worker checks fingerprints and decodes the graph and parking from the
+same receipt before installation. A writer replaces the receipt last. An
+interrupted publication can require a rebuild, never a mix of generations.
+The offline path rebuilds from intact provider receipts and terrain tiles
+without fetching or pruning sources.
+
 Corpus replacement rebinds every saved trail before publication. A trail either
 realizes within the declared spatial-deviation tolerance or produces a named
 migration fault; it may not silently choose a nearby parallel facility.

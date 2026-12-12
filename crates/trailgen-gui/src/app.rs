@@ -22,9 +22,7 @@ use crate::{
     search_boundary::{self, BoundaryDraft, BoundaryEvent},
     session_state::{ManualDraft, SessionState},
     sheet::TrailSheet,
-    trail_data::{
-        Event as TrailDataEvent, Mutation as TrailDataMutation, TrailData, progress_status,
-    },
+    trail_data::{Event as TrailDataEvent, Mutation as TrailDataMutation, TrailData},
 };
 use anyhow::{Context as _, Result};
 use brass_poolrooms::water::{Domain, Frame as WaterFrame, Surface, Wetness};
@@ -147,7 +145,6 @@ pub struct TrailApp {
     map_rect: egui::Rect,
     map_regime: MapRegime,
     workspace_signal: Option<Action>,
-    post_armament: Option<TrailDataMutation>,
 }
 
 #[derive(Clone)]
@@ -972,7 +969,12 @@ impl CorpusForge {
                     {
                         thread::sleep(Duration::from_millis(delay));
                     }
-                    let graph = product_phase!("corpus.load", Project::load_graph(&root)?);
+                    let config =
+                        product_phase!("corpus.data_config", trailgen_data::project_config(&root)?);
+                    let (graph, parking_places) = product_phase!(
+                        "corpus.load",
+                        Project::load_corpus(&root, config.governed, offline)?
+                    );
                     let legacy_routes = if read_legacy_routes {
                         product_phase!(
                             "corpus.legacy_routes",
@@ -985,10 +987,6 @@ impl CorpusForge {
                         "corpus.edge_index",
                         EdgeIndex::forge(&graph)
                     ));
-                    let parking_places = product_phase!(
-                        "corpus.load_parking",
-                        trailgen_data::indexed_parking(&root)?
-                    );
                     let parking = product_phase!(
                         "corpus.parking_atlas",
                         ParkingAtlas::forge(&parking_places, &graph, &edge_index)
@@ -1010,8 +1008,6 @@ impl CorpusForge {
                         "corpus.editor_worker",
                         EditorForge::spawn(&worker_ctx, Arc::clone(&graph))?
                     );
-                    let config =
-                        product_phase!("corpus.data_config", trailgen_data::project_config(&root)?);
                     let bounds = config
                         .regions
                         .iter()
@@ -1154,10 +1150,8 @@ impl TrailApp {
         offline: bool,
         session_state_path: PathBuf,
         trail_data: trailgen_data::TrailDataConfig,
-        indexed: Option<&trailgen_data::Summary>,
     ) -> Result<Self> {
-        let mut app =
-            Self::raise_shell(ctx, root, offline, session_state_path, trail_data, indexed)?;
+        let mut app = Self::raise_shell(ctx, root, offline, session_state_path, trail_data)?;
         app.vector = product_phase!(
             "project.vector_field",
             raise_region_vector(ctx, &app.root, &app.regions, offline)
@@ -1171,10 +1165,9 @@ impl TrailApp {
         offline: bool,
         session_state_path: PathBuf,
         trail_data: trailgen_data::TrailDataConfig,
-        indexed: Option<&trailgen_data::Summary>,
         retained_vector: &mut Basemap,
     ) -> Result<Self> {
-        let app = Self::raise_shell(ctx, root, offline, session_state_path, trail_data, indexed)?;
+        let app = Self::raise_shell(ctx, root, offline, session_state_path, trail_data)?;
         let source = region_vector_source(&app.root, &app.regions, offline)?
             .context("survey promotion has no map area")?;
         retained_vector.retarget(ctx, source)?;
@@ -1196,7 +1189,6 @@ impl TrailApp {
         offline: bool,
         session_state_path: PathBuf,
         trail_data: trailgen_data::TrailDataConfig,
-        indexed: Option<&trailgen_data::Summary>,
     ) -> Result<Self> {
         let _open = enter_raise_span(root);
         let project = product_phase!("project.open", Project::open(root)?);
@@ -1204,7 +1196,6 @@ impl TrailApp {
             "project.session_state",
             SessionState::load(&session_state_path, &project.root)
         );
-        let refresh = !offline && !trail_data.regions.is_empty() && indexed.is_none();
         let relief = product_phase!("project.relief", Relief::raise(ctx, &project.root)?);
         let civic = product_phase!(
             "project.civic_areas",
@@ -1292,7 +1283,6 @@ impl TrailApp {
             map_rect: egui::Rect::ZERO,
             map_regime: MapRegime::Browse,
             workspace_signal: None,
-            post_armament: refresh.then_some(TrailDataMutation::Refresh),
         })
     }
 
@@ -1327,10 +1317,6 @@ impl TrailApp {
         product_phase!(
             "pulse.saved_projections",
             self.absorb_saved_projections(ui.ctx(), &mut drain)
-        );
-        product_phase!(
-            "pulse.deferred_trail_refresh",
-            self.tend_post_armament(ui.ctx())
         );
         if let Some(alarm) =
             product_phase!("pulse.civic_events", self.civic.pulse(ui.ctx(), &mut drain))
@@ -5157,50 +5143,39 @@ impl TrailApp {
         let CorpusTask::Acquiring(corpus) = task else {
             unreachable!("corpus task was exhaustively matched");
         };
-        let mut events = Vec::new();
-        while let Some(event) = drain.receive(&corpus.events) {
-            events.push(event);
-        }
-        if !corpus.events.is_empty() {
-            ctx.request_repaint();
-        }
-        for event in events {
-            match event {
-                TrailDataEvent::Progress(event) => {
-                    self.trail_data_status = Some(progress_status(&event));
-                }
-                TrailDataEvent::Ready(Some(summary)) => {
-                    self.regions = summary.regions;
-                    self.trail_data_status = Some("Preparing the updated trail map…".to_owned());
-                    match CorpusForge::spawn(ctx, self.root.clone(), false, self.offline) {
-                        Ok(forge) => self.corpus = Some(CorpusTask::Preparing(forge)),
-                        Err(err) => {
-                            self.corpus = None;
-                            self.status = format!("Could not prepare updated trail data: {err:#}");
-                            self.trail_data_status = Some("Trail update failed.".to_owned());
-                        }
+        let Some(event) = corpus.poll(ctx, drain) else {
+            return;
+        };
+        match event {
+            TrailDataEvent::Progress(status) => self.trail_data_status = Some(status),
+            TrailDataEvent::Ready(Some(summary)) => {
+                self.regions = summary.regions;
+                self.trail_data_status = Some("Preparing the updated trail map…".to_owned());
+                match CorpusForge::spawn(ctx, self.root.clone(), false, self.offline) {
+                    Ok(forge) => self.corpus = Some(CorpusTask::Preparing(forge)),
+                    Err(err) => {
+                        self.corpus = None;
+                        self.status = format!("Could not prepare updated trail data: {err:#}");
+                        self.trail_data_status = Some("Trail update failed.".to_owned());
                     }
-                    return;
                 }
-                TrailDataEvent::Ready(None) => {
-                    self.regions.clear();
-                    self.region_names.clear();
-                    self.trail_data_status = Some("No map areas downloaded.".to_owned());
-                    self.workspace_signal = Some(Action::Reload);
-                    self.corpus = None;
-                    self.inscribe_library();
-                    return;
+            }
+            TrailDataEvent::Ready(None) => {
+                self.regions.clear();
+                self.region_names.clear();
+                self.trail_data_status = Some("No map areas downloaded.".to_owned());
+                self.workspace_signal = Some(Action::Reload);
+                self.corpus = None;
+                self.inscribe_library();
+            }
+            TrailDataEvent::Fault(fault) => {
+                self.status = format!("Trail update failed: {fault}");
+                self.trail_data_status = Some("Trail update failed.".to_owned());
+                if let Ok(config) = trailgen_data::project_config(&self.root) {
+                    self.regions = config.regions;
+                    self.region_names = config.region_names;
                 }
-                TrailDataEvent::Fault(fault) => {
-                    self.status = format!("Trail update failed: {fault}");
-                    self.trail_data_status = Some("Trail update failed.".to_owned());
-                    if let Ok(config) = trailgen_data::project_config(&self.root) {
-                        self.regions = config.regions;
-                        self.region_names = config.region_names;
-                    }
-                    self.corpus = None;
-                    return;
-                }
+                self.corpus = None;
             }
         }
     }
@@ -5279,19 +5254,6 @@ impl TrailApp {
         }
         self.inscribe_library();
         Ok(())
-    }
-
-    fn tend_post_armament(&mut self, ctx: &egui::Context) {
-        if self.sinew.is_none() || self.corpus.is_some() || self.view.is_editing() {
-            return;
-        }
-        let Some(mutation) = self.post_armament.take() else {
-            return;
-        };
-        if let Err(err) = self.strike_corpus(ctx, mutation) {
-            self.status = format!("Could not refresh trail data: {err:#}");
-            self.trail_data_status = Some("Trail refresh failed.".to_owned());
-        }
     }
 
     fn active_trailhead(&self) -> Option<Trailhead> {

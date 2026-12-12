@@ -21,8 +21,10 @@ durable or rendered oracle before passing. Tests never call product internals.
    continuation, draw a second map area with immediate feedback, retain the
    prior basemap through acquisition and installation, resize the area by its
    typed corner handle, refresh without unloading the saved trail or focused
-   view, then recover both areas, the trail, and the color projection after
-   restart. Base Pace must reach strict XDG configuration and survive restart. No
+   view, then invalidate the corpus recipe and recover both areas, the trail,
+   and the color projection offline. Reopen the kept design in the editor on
+   two launches: its walk must agree and the second must reuse the receipt.
+   Base Pace must reach strict XDG configuration and survive restart. No
    intervening witness may report zero presented basemap tiles. The neutral
    restart must not paint the retained Finder trailhead pin.
 2. **Refine deliberately.** Open a saved trail without moving the inspector,

@@ -55,13 +55,45 @@ pub fn run(harness: &Harness<'_>) -> Result<()> {
     drop(app);
 
     exercise_map_area_lifecycle(harness)?;
-    verify_area_persistence(harness)?;
+    verify_offline_upgrade(harness)
+}
 
+fn verify_offline_upgrade(harness: &Harness<'_>) -> Result<()> {
+    const INDEX: &str = "discover-loop/cache/trails.json";
+    demand(
+        region_ledger(harness)?.len() == 2,
+        "map-area add/resize transaction did not survive process exit",
+    )?;
+    let current = read_json(harness.testbed, INDEX)?;
+    // Keep the inputs and user data, but leave a receipt from a different recipe.
+    let _obsolete = harness.testbed.write_private(INDEX, br#"{"schema":1}"#)?;
+
+    let signature = reopen_saved_walk(harness)?;
+    demand(
+        read_json(harness.testbed, INDEX)? == current,
+        "offline rebuild did not reproduce the committed corpus",
+    )?;
+    // Insignificant JSON whitespace distinguishes reuse from a silent rewrite.
+    let mut marked = harness.testbed.read_private(INDEX)?;
+    marked.push(b'\n');
+    let _marked = harness.testbed.write_private(INDEX, &marked)?;
+    demand(
+        reopen_saved_walk(harness)? == signature,
+        "the next opening rebound the saved design to a different walk",
+    )?;
+    demand(
+        harness.testbed.read_private(INDEX)? == marked,
+        "the next opening rebuilt an intact corpus",
+    )
+}
+
+fn reopen_saved_walk(harness: &Harness<'_>) -> Result<u64> {
     let restarted = harness.launch_gui(Some(ROOT), DataMode::Offline, RunClass::Functional)?;
     let mut story = harness.story(&restarted, RunClass::Functional)?;
     let restored = story.wait_within(
         Duration::from_secs(30),
         shows::workspace(Workspace::Trail)
+            & shows::corpus(CorpusPhase::Idle)
             & shows::view(View::Browse)
             & shows::library(1)
             & shows::areas(2)
@@ -80,8 +112,20 @@ pub fn run(harness: &Harness<'_>) -> Result<()> {
         "restored Library row vanished",
     )?;
     let _opened = focus_library_trail(&mut story, &trail)?;
+    reveal_inspector_target(&mut story, Target::FocusEdit)?;
+    let bound = story
+        .click(Target::FocusEdit)?
+        .until(
+            shows::editor_origin(crate::observation::EditorOrigin::Saved) & shows::editor_ready(),
+        )?
+        .into_value();
     restarted.terminate()?;
-    Ok(())
+    bound
+        .state
+        .editor
+        .as_ref()
+        .and_then(|editor| editor.route_signature)
+        .ok_or_else(|| crate::harness::verdict("the kept trail did not bind to the offline corpus"))
 }
 
 fn exercise_command_guide(
@@ -389,10 +433,12 @@ fn exercise_map_area_lifecycle(harness: &Harness<'_>) -> Result<()> {
         .motion_to(selection.to, Motion::default())?
         .within(instant_budget())
         .until(shows::area_drawing(true))?;
-    let preview = story.capture()?;
-    demand(
-        baseline.difference_region(&preview, selection.region, 4)? >= 0.003,
-        "dragging a map area produced no immediate rendered rectangle",
+    let _preview = story.session().wait_changed_region(
+        &baseline,
+        selection.region,
+        0.003,
+        4,
+        Duration::from_secs(2),
     )?;
     let release = story.session().button_up(Button::Primary)?;
     let added = story
@@ -560,14 +606,27 @@ fn resize_second_area(story: &mut TrailStory<'_, '_>, baseline_water: usize) -> 
         .reaction(press)
         .within(instant_budget())
         .until(shows::area_resizing(Some((1, AreaCorner::Southeast))))?;
-    let _previewed = story
+    let previewed = story
         .motion_to(destination, Motion::default())?
         .within(instant_budget())
         .until(shows::area_resizing(Some((1, AreaCorner::Southeast))))?;
-    let preview = story.capture()?;
+    let grip = previewed
+        .into_value()
+        .anchor(&target.to_string())
+        .ok_or_else(|| crate::harness::verdict("the dragged map corner disappeared"))?
+        .center();
     demand(
-        baseline.difference_region(&preview, mutation, 4)? >= 0.003,
-        "dragging an area corner produced no rendered resize preview",
+        grip.0.abs_diff(destination.0) <= 1 && grip.1.abs_diff(destination.1) <= 1,
+        "the resized map corner did not follow the pointer",
+    )?;
+    // Submission and X11 capture are different fences. Keep holding the grip
+    // until the preview is visible; the presentation budget above is unchanged.
+    let _preview = story.session().wait_changed_region(
+        &baseline,
+        mutation,
+        0.003,
+        4,
+        Duration::from_secs(2),
     )?;
     let release = story.session().button_up(Button::Primary)?;
     let _committed = story.reaction(release).within(instant_budget()).until(
@@ -758,13 +817,6 @@ fn area_name(harness: &Harness<'_>, id: &str) -> Result<Option<String>> {
         .and_then(|names| names.get(id))
         .and_then(toml::Value::as_str)
         .map(str::to_owned))
-}
-
-fn verify_area_persistence(harness: &Harness<'_>) -> Result<()> {
-    demand(
-        region_ledger(harness)?.len() == 2,
-        "map-area add/resize transaction did not survive process exit",
-    )
 }
 
 fn near_map(left: [f64; 2], right: [f64; 2]) -> bool {

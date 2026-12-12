@@ -10,9 +10,7 @@ use crate::{
     map_source,
     session_state::SessionState,
     sheet::TrailSheet,
-    trail_data::{
-        Event as TrailDataEvent, Mutation as TrailDataMutation, TrailData, progress_status,
-    },
+    trail_data::{Event as TrailDataEvent, Mutation as TrailDataMutation, TrailData},
 };
 use anyhow::{Context as _, Result, ensure};
 use brass_poolrooms::water::{Frame as WaterFrame, Surface};
@@ -86,7 +84,6 @@ impl ProjectSuccession<'_> {
         offline: bool,
         session_state_path: PathBuf,
         config: trailgen_data::TrailDataConfig,
-        indexed: Option<&trailgen_data::Summary>,
     ) -> Result<TrailApp> {
         match self {
             Self::Reload(ProjectWorkspace::Survey(survey)) => TrailApp::raise_from_survey(
@@ -95,11 +92,10 @@ impl ProjectSuccession<'_> {
                 offline,
                 session_state_path,
                 config,
-                indexed,
                 survey.vector_mut(),
             ),
             Self::Reload(ProjectWorkspace::Trail(_)) | Self::Open => {
-                TrailApp::raise(ctx, root, offline, session_state_path, config, indexed)
+                TrailApp::raise(ctx, root, offline, session_state_path, config)
             }
         }
     }
@@ -188,7 +184,7 @@ impl Workbench {
         let settings_attention = self.configuration.fault().is_some();
         let configuration = &mut self.configuration;
         let settings = &mut self.settings;
-        self.transition = match &mut self.mode {
+        let transition = match &mut self.mode {
             WorkbenchMode::Project {
                 workspace,
                 application_paths,
@@ -208,6 +204,8 @@ impl Workbench {
                         ProjectSuccession::Reload(workspace),
                     ) {
                         Ok(mut workspace) => {
+                            let inherit_survey_vector = inherit_survey_vector
+                                && matches!(workspace, ProjectWorkspace::Trail(_));
                             workspace.restore_reload_frame(frame);
                             Some(WorkbenchTransition::Project {
                                 workspace,
@@ -234,6 +232,11 @@ impl Workbench {
             }
             WorkbenchMode::Limbo => unreachable!("workbench transition escaped its pulse"),
         };
+        // A layout discard can run pulse again before the host presents this
+        // frame. The first pass already consumed the worker's terminal event.
+        if self.transition.is_none() {
+            self.transition = transition;
+        }
         self.show_settings(ui.ctx());
     }
 
@@ -638,8 +641,13 @@ impl SurveyWorkbench {
             living_wait: LivingWait::default(),
             map_rect: egui::Rect::ZERO,
         };
-        if !offline && !project.regions.is_empty() {
-            project.strike(ctx, TrailDataMutation::Refresh)?;
+        if !project.regions.is_empty() {
+            let mutation = if offline {
+                TrailDataMutation::Restore
+            } else {
+                TrailDataMutation::Refresh
+            };
+            project.strike(ctx, mutation)?;
         }
         Ok(project)
     }
@@ -1163,40 +1171,35 @@ impl SurveyWorkbench {
         let Some(corpus) = &self.corpus else {
             return;
         };
-        let mut finished = false;
-        while let Some(event) = drain.receive(&corpus.events) {
-            match event {
-                TrailDataEvent::Progress(event) => self.corpus_status = progress_status(&event),
-                TrailDataEvent::Ready(Some(summary)) => {
-                    self.corpus_status =
-                        format!("Trail data ready in {} map area(s).", summary.regions.len());
-                    self.regions = summary.regions;
-                    self.fault = None;
-                    *action = Some(WorkspaceAction::Reload);
-                    finished = true;
-                }
-                TrailDataEvent::Ready(None) => {
-                    self.regions.clear();
-                    self.region_names.clear();
-                    "No map areas downloaded.".clone_into(&mut self.corpus_status);
-                    self.fault = None;
-                    finished = true;
-                }
-                TrailDataEvent::Fault(fault) => {
-                    "Trail update failed.".clone_into(&mut self.corpus_status);
-                    self.fault = Some(fault);
-                    if let Ok(config) = trailgen_data::project_config(&self.root) {
-                        self.regions = config.regions;
-                        self.region_names = config.region_names;
-                    }
-                    finished = true;
-                }
+        let Some(event) = corpus.poll(ctx, drain) else {
+            return;
+        };
+        match event {
+            TrailDataEvent::Progress(status) => self.corpus_status = status,
+            TrailDataEvent::Ready(Some(summary)) => {
+                self.corpus_status =
+                    format!("Trail data ready in {} map area(s).", summary.regions.len());
+                self.regions = summary.regions;
+                self.fault = None;
+                *action = Some(WorkspaceAction::Reload);
+                self.corpus = None;
             }
-        }
-        if finished {
-            self.corpus = None;
-        } else if !corpus.events.is_empty() {
-            ctx.request_repaint();
+            TrailDataEvent::Ready(None) => {
+                self.regions.clear();
+                self.region_names.clear();
+                "No map areas downloaded.".clone_into(&mut self.corpus_status);
+                self.fault = None;
+                self.corpus = None;
+            }
+            TrailDataEvent::Fault(fault) => {
+                "Trail update failed.".clone_into(&mut self.corpus_status);
+                self.fault = Some(fault);
+                if let Ok(config) = trailgen_data::project_config(&self.root) {
+                    self.regions = config.regions;
+                    self.region_names = config.region_names;
+                }
+                self.corpus = None;
+            }
         }
     }
 
@@ -1679,12 +1682,8 @@ fn forge_project_workspace(
     let has_graph = root.join("routes/generated.graph.json").is_file()
         || root.join(trailgen_core::GRAPH_CACHE).is_file();
     let config = trailgen_data::project_config(&root)?;
-    let indexed = if config.governed {
-        trailgen_data::indexed_summary(&root)?
-    } else {
-        None
-    };
-    let trail_ready = trail_workspace_ready(has_graph, config.governed, indexed.is_some());
+    let indexed = config.governed && trailgen_data::index_hint(&root, &config)?;
+    let trail_ready = trail_workspace_ready(has_graph, config.governed, indexed);
     let workspace = if trail_ready {
         let app = succession.raise(
             ctx,
@@ -1692,7 +1691,6 @@ fn forge_project_workspace(
             offline,
             application_paths.session_state_path(&root),
             config,
-            indexed.as_ref(),
         )?;
         ProjectWorkspace::Trail(Box::new(app))
     } else {

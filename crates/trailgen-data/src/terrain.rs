@@ -28,7 +28,7 @@ pub struct TerrainTileId {
 }
 
 impl TerrainTileId {
-    fn relative_path(self) -> PathBuf {
+    pub(super) fn relative_path(self) -> PathBuf {
         PathBuf::from("sources/mapzen-terrain")
             .join(self.z.to_string())
             .join(self.x.to_string())
@@ -53,11 +53,6 @@ pub struct TerrainReceipt {
     pub raw: SourceFingerprint,
 }
 
-pub struct TerrainSource {
-    pub receipt: TerrainReceipt,
-    bytes: Vec<u8>,
-}
-
 #[derive(Clone, Debug)]
 pub struct TopographicTile {
     pub id: TerrainTileId,
@@ -79,7 +74,7 @@ impl TopographicTile {
     reason = "sub-centimeter DEM precision is immaterial to ten-meter isohypses"
 )]
 pub fn topographic_tile(project: &Path, receipt: &TerrainReceipt) -> Result<TopographicTile> {
-    let path = project.join(&receipt.raw_path);
+    let path = project.join(receipt.tile.relative_path());
     let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
     ensure!(
         fingerprint(&bytes) == receipt.raw,
@@ -106,22 +101,31 @@ pub fn acquire(
     regions: &[SurveyRegion],
     fetch_missing: bool,
     emit: &mut impl FnMut(Event),
-) -> Result<Vec<TerrainSource>> {
-    let tiles = desired_tiles(regions);
-    let total = tiles.len();
+) -> Result<Option<TerrainAtlas>> {
+    let desired = desired_tiles(regions);
+    let Some(zoom) = desired.first().map(|tile| tile.z) else {
+        return Ok(None);
+    };
+    let total = desired.len();
     let endpoint =
         env::var("TRAILGEN_TERRAIN_ENDPOINT").unwrap_or_else(|_| DEFAULT_ENDPOINT.to_owned());
     let mut client = None;
-    let mut sources = Vec::with_capacity(tiles.len());
+    let mut atlas = TerrainAtlas {
+        zoom,
+        tiles: BTreeMap::new(),
+        receipts: Vec::with_capacity(total),
+    };
     emit(Event::Elevating { complete: 0, total });
-    for (slot, tile) in tiles.into_iter().enumerate() {
+    for tile in desired {
         let relative = tile.relative_path();
         let path = project.join(&relative);
-        let cached = fs::read(&path)
-            .ok()
-            .filter(|bytes| Tile::decode(bytes).is_ok());
-        let bytes = if let Some(bytes) = cached {
-            bytes
+        let cached = match fs::read(&path) {
+            Ok(bytes) => Tile::decode(&bytes).ok().map(|decoded| (bytes, decoded)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        };
+        let (bytes, decoded) = if let Some(cached) = cached {
+            cached
         } else {
             ensure!(
                 fetch_missing,
@@ -130,9 +134,13 @@ pub fn acquire(
                 tile.x,
                 tile.y
             );
-            let client = client.get_or_insert_with(|| {
-                provider_client("terrain", Duration::from_mins(1))
-                    .expect("static terrain client configuration is valid")
+            let client = match &mut client {
+                Some(client) => client,
+                slot @ None => slot.insert(provider_client("terrain", Duration::from_mins(1))?),
+            };
+            emit(Event::DownloadingTerrain {
+                tile: atlas.receipts.len() + 1,
+                total,
             });
             let response = client
                 .get(tile.url(&endpoint))
@@ -146,24 +154,22 @@ pub fn acquire(
                     )
                 })?;
             let bytes = read_bounded(response, MAX_TILE_BYTES, "terrain tile")?;
-            Tile::decode(&bytes).context("decode terrain provider response")?;
+            let decoded = Tile::decode(&bytes).context("decode terrain provider response")?;
             write_atomic(&path, &bytes)?;
-            bytes
+            (bytes, decoded)
         };
-        sources.push(TerrainSource {
-            receipt: TerrainReceipt {
-                tile,
-                raw_path: relative,
-                raw: fingerprint(&bytes),
-            },
-            bytes,
+        let _old = atlas.tiles.insert((tile.x, tile.y), decoded);
+        atlas.receipts.push(TerrainReceipt {
+            tile,
+            raw_path: relative,
+            raw: fingerprint(&bytes),
         });
         emit(Event::Elevating {
-            complete: slot + 1,
+            complete: atlas.receipts.len(),
             total,
         });
     }
-    Ok(sources)
+    Ok(Some(atlas))
 }
 
 pub fn desired_tiles(regions: &[SurveyRegion]) -> Vec<TerrainTileId> {
@@ -203,26 +209,7 @@ fn tile_at(coord: Coord, z: u8) -> TerrainTileId {
 pub struct TerrainAtlas {
     zoom: u8,
     tiles: BTreeMap<(u32, u32), Tile>,
-}
-
-impl TerrainAtlas {
-    pub fn decode(sources: &[TerrainSource]) -> Result<Option<Self>> {
-        let Some(zoom) = sources.first().map(|source| source.receipt.tile.z) else {
-            return Ok(None);
-        };
-        ensure!(
-            sources.iter().all(|source| source.receipt.tile.z == zoom),
-            "terrain corpus mixes zoom levels"
-        );
-        let tiles = sources
-            .iter()
-            .map(|source| {
-                let id = source.receipt.tile;
-                Ok(((id.x, id.y), Tile::decode(&source.bytes)?))
-            })
-            .collect::<Result<_>>()?;
-        Ok(Some(Self { zoom, tiles }))
-    }
+    pub receipts: Vec<TerrainReceipt>,
 }
 
 impl ElevationSampler for TerrainAtlas {
@@ -311,10 +298,10 @@ impl Tile {
         let info = reader
             .next_frame(&mut buffer)
             .context("decode terrain PNG")?;
-        let pixels = &buffer[..info.buffer_size()];
+        buffer.truncate(info.buffer_size());
         let rgb = match info.color_type {
-            png::ColorType::Rgb => pixels.to_vec(),
-            png::ColorType::Rgba => pixels
+            png::ColorType::Rgb => buffer,
+            png::ColorType::Rgba => buffer
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -362,6 +349,7 @@ mod tests {
     fn void_and_bathymetric_pixels_do_not_poison_hiking_profiles() {
         let atlas = TerrainAtlas {
             zoom: 0,
+            receipts: Vec::new(),
             tiles: BTreeMap::from([(
                 (0, 0),
                 Tile {

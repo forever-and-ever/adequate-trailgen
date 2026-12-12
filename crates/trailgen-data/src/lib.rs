@@ -1,9 +1,14 @@
 //! Shared trail-source acquisition, sequestration, and graph indexing.
 
+mod index;
 pub mod persistence;
 mod providers;
 mod terrain;
 
+pub use index::{
+    IndexedCorpus, Topography, index_hint, indexed_parking, indexed_summary, indexed_topography,
+    indexed_topography_identity,
+};
 pub use providers::{
     AuthorityTrailProvider, DEFAULT_NY_STATE_PARKS_ENDPOINT, DEFAULT_TEXAS_STATE_PARKS_ENDPOINT,
     DEFAULT_USGS_TRAILS_ENDPOINT, NetworkProvider, NormalizedNetwork, ProviderDescriptor,
@@ -49,12 +54,13 @@ pub const FALLBACK_OVERPASS_ENDPOINT: &str = "https://overpass.private.coffee/ap
 pub const MAX_REGION_DEG2: f64 = 4.0;
 pub(crate) const MAX_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
 const AUTOMATIC_OSM_PROFILE: OsmProfile = OsmProfile::All;
-const INDEX_SCHEMA: u8 = 24;
+/// Change when the same source receipts would forge a different corpus.
+const CORPUS_RECIPE: u8 = 25;
 const RAW_SCHEMA: u8 = 4;
 const PARKING_CACHE_SCHEMA: u8 = 1;
 /// Every durable format a prepared project's sources and caches carry beside
 /// its graph; a project prepared under others is prepared again.
-pub const PROJECT_FORMATS: [u8; 3] = [INDEX_SCHEMA, RAW_SCHEMA, PARKING_CACHE_SCHEMA];
+pub const PROJECT_FORMATS: [u8; 3] = [CORPUS_RECIPE, RAW_SCHEMA, PARKING_CACHE_SCHEMA];
 const MAX_OSM_CONNECTOR_M: f64 = 1_000.0;
 const LOCATION_CACHE: &str = "sources/location.json";
 const TRAIL_INDEX: &str = "cache/trails.json";
@@ -193,86 +199,6 @@ pub struct Summary {
     pub reused: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct Topography {
-    pub identity: String,
-    pub tiles: Vec<TopographicTile>,
-}
-
-/// Read the canonical public-parking index prepared with the routing corpus.
-pub fn indexed_parking(project: &Path) -> Result<Vec<ParkingPlace>> {
-    let index = match fs::read(project.join(TRAIL_INDEX)) {
-        Ok(raw) => match serde_json::from_slice::<TrailIndex>(&raw) {
-            Ok(index) if index.schema == INDEX_SCHEMA => index,
-            Ok(_) | Err(_) => return Ok(Vec::new()),
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err).context("read trail index for parking"),
-    };
-    let path = project.join(PARKING_INDEX);
-    let raw = match fs::read(&path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
-    };
-    if fingerprint(&raw) != index.parking {
-        return Ok(Vec::new());
-    }
-    let cache = serde_json::from_slice::<ParkingCache>(&raw)
-        .with_context(|| format!("parse {}", path.display()))?;
-    ensure!(
-        cache.schema == PARKING_CACHE_SCHEMA,
-        "parking index schema is obsolete"
-    );
-    Ok(cache.places)
-}
-
-/// The content address of the indexed elevation field, without decoding its rasters.
-pub fn indexed_topography_identity(project: &Path) -> Result<Option<String>> {
-    Ok(topographic_index(project)?.map(|index| topographic_identity(&index)))
-}
-
-/// Read the indexed elevation field used to enrich this project's trail graph.
-pub fn indexed_topography(project: &Path) -> Result<Option<Topography>> {
-    let Some(index) = topographic_index(project)? else {
-        return Ok(None);
-    };
-    let identity = topographic_identity(&index);
-    let tiles = index
-        .elevation
-        .iter()
-        .map(|receipt| terrain::topographic_tile(project, receipt))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Some(Topography { identity, tiles }))
-}
-
-fn topographic_index(project: &Path) -> Result<Option<TrailIndex>> {
-    let path = project.join(TRAIL_INDEX);
-    let raw = match fs::read(&path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
-    };
-    let index: TrailIndex =
-        serde_json::from_slice(&raw).with_context(|| format!("parse {}", path.display()))?;
-    ensure!(
-        index.schema == INDEX_SCHEMA,
-        "trail index schema is obsolete"
-    );
-    Ok((!index.elevation.is_empty()).then_some(index))
-}
-
-fn topographic_identity(index: &TrailIndex) -> String {
-    let mut identity = Sha256::new();
-    for receipt in &index.elevation {
-        identity.update(receipt.tile.z.to_le_bytes());
-        identity.update(receipt.tile.x.to_le_bytes());
-        identity.update(receipt.tile.y.to_le_bytes());
-        identity.update(receipt.raw.sha256.as_bytes());
-    }
-    hex(&identity.finalize())
-}
-
 fn hex(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -338,6 +264,11 @@ pub enum Event {
         provider: ProviderId,
         bytes: u64,
     },
+    Upgrading,
+    DownloadingTerrain {
+        tile: usize,
+        total: usize,
+    },
     Elevating {
         complete: usize,
         total: usize,
@@ -361,8 +292,12 @@ impl Event {
                 let tenth = (bytes % 1_048_576) * 10 / 1_048_576;
                 format!("SEQUESTERED {mib}.{tenth} MIB FROM {provider}")
             }
+            Self::Upgrading => "UPDATING TRAIL INDEX FOR THIS TRAILGEN VERSION".to_owned(),
+            Self::DownloadingTerrain { tile, total } => {
+                format!("DOWNLOADING TOPOGRAPHY · TILE {tile}/{total}")
+            }
             Self::Elevating { complete, total } => {
-                format!("FETCHING TOPOGRAPHY · {complete}/{total} TILES")
+                format!("PREPARING TOPOGRAPHY · {complete}/{total} TILES")
             }
             Self::Indexing => "INDEXING ROUTABLE TRAIL GRAPH".to_owned(),
             Self::Ready(summary) if summary.reused => {
@@ -528,6 +463,14 @@ impl Overpass {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Survey {
+    Open,
+    Restore,
+    Refresh,
+    Excise,
+}
+
 pub struct Surveyor<L = Nominatim> {
     locator: L,
     providers: Vec<Box<dyn NetworkProvider>>,
@@ -624,7 +567,7 @@ where
             config.regions.push(region);
         }
         configure_project(project, &config)?;
-        self.reconcile(project, &config, true, &mut emit)
+        self.reconcile(project, &config, Survey::Refresh, &mut emit)
     }
 
     /// Rebuild the live-area graph, fetching any missing region receipts.
@@ -640,7 +583,8 @@ where
         // is the migration boundary: persist that canonical law before any
         // receipt is judged or fetched.
         configure_project(project, &config)?;
-        self.reconcile(project, &config, true, &mut emit).map(Some)
+        self.reconcile(project, &config, Survey::Refresh, &mut emit)
+            .map(Some)
     }
 
     /// Excise one rectangle and rebuild solely from the surviving receipts.
@@ -665,7 +609,8 @@ where
             reap_provider_receipts(project, &[], &self.provider_descriptors())?;
             return Ok(None);
         }
-        self.reconcile(project, &config, false, &mut emit).map(Some)
+        self.reconcile(project, &config, Survey::Excise, &mut emit)
+            .map(Some)
     }
 
     /// Move one live rectangle while preserving its ordered slot and human name.
@@ -695,7 +640,7 @@ where
             "that map area duplicates another downloaded area"
         );
         if replacement.id == id {
-            return self.reconcile(project, &config, true, &mut emit);
+            return self.reconcile(project, &config, Survey::Refresh, &mut emit);
         }
         config.regions[slot] = replacement;
         let replacement_id = config.regions[slot].id.clone();
@@ -703,16 +648,44 @@ where
             let _old = config.region_names.insert(replacement_id, name);
         }
         configure_project(project, &config)?;
-        self.reconcile(project, &config, true, &mut emit)
+        self.reconcile(project, &config, Survey::Refresh, &mut emit)
+    }
+
+    /// Open one coherent graph and parking index, repairing derived state if necessary.
+    /// Offline openings neither acquire missing inputs nor prune source receipts.
+    pub fn open_corpus(
+        &self,
+        project: &Path,
+        offline: bool,
+        mut emit: impl FnMut(Event),
+    ) -> Result<IndexedCorpus> {
+        validate_project(project)?;
+        let config = project_config(project)?;
+        let survey = if offline {
+            Survey::Restore
+        } else {
+            Survey::Open
+        };
+        self.prepare(project, &config, survey, &mut emit)
     }
 
     fn reconcile(
         &self,
         project: &Path,
         config: &TrailDataConfig,
-        fetch_missing: bool,
+        survey: Survey,
         emit: &mut impl FnMut(Event),
     ) -> Result<Summary> {
+        Ok(self.prepare(project, config, survey, emit)?.summary)
+    }
+
+    fn prepare(
+        &self,
+        project: &Path,
+        config: &TrailDataConfig,
+        survey: Survey,
+        emit: &mut impl FnMut(Event),
+    ) -> Result<IndexedCorpus> {
         ensure!(
             !config.regions.is_empty(),
             "live area has no survey regions"
@@ -722,12 +695,15 @@ where
             .iter()
             .map(|provider| provider.descriptor())
             .collect::<Vec<_>>();
-        if let Some(mut summary) =
-            reusable_index(project, config, Some(&descriptors), !self.fixed_providers)?
+        let fetch_missing = matches!(survey, Survey::Open | Survey::Refresh);
+        let updating = matches!(survey, Survey::Refresh | Survey::Excise);
+        if let Some(index) = TrailIndex::current(project, config, emit)?
+            && index.covers(project, &descriptors, !self.fixed_providers, updating)?
+            && let Some(mut corpus) = index.load(project)?
         {
-            summary.reused = true;
-            emit(Event::Ready(summary.clone()));
-            return Ok(summary);
+            corpus.summary.reused = true;
+            emit(Event::Ready(corpus.summary.clone()));
+            return Ok(corpus);
         }
 
         let mut sources = Vec::with_capacity(config.regions.len() * providers.len());
@@ -796,15 +772,17 @@ where
             }
         }
         let terrain = if self.fixed_providers {
-            Vec::new()
+            None
         } else {
             terrain::acquire(project, &config.regions, fetch_missing, emit)?
         };
         emit(Event::Indexing);
-        let summary = index_corpus(project, config, &sources, &providers, &terrain)?;
-        reap_provider_receipts(project, &sources, &self.provider_descriptors())?;
-        emit(Event::Ready(summary.clone()));
-        Ok(summary)
+        let corpus = index_corpus(project, config, &sources, &providers, terrain)?;
+        if updating {
+            reap_provider_receipts(project, &sources, &self.provider_descriptors())?;
+        }
+        emit(Event::Ready(corpus.summary.clone()));
+        Ok(corpus)
     }
 
     fn provider_ids(&self) -> Vec<ProviderId> {
@@ -1235,7 +1213,9 @@ struct NominatimReply {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct TrailIndex {
-    schema: u8,
+    #[serde(rename = "schema")]
+    recipe: u8,
+    law: GraphLaw,
     summary: Summary,
     sources: Vec<ProviderReceipt>,
     #[serde(default)]
@@ -1284,7 +1264,7 @@ struct ProviderSource {
     origin: String,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 struct GraphLaw {
     snap_tolerance_m: f64,
@@ -1363,8 +1343,8 @@ fn index_corpus(
     config: &TrailDataConfig,
     sources: &[ProviderSource],
     providers: &[&dyn NetworkProvider],
-    terrain: &[terrain::TerrainSource],
-) -> Result<Summary> {
+    terrain: Option<terrain::TerrainAtlas>,
+) -> Result<IndexedCorpus> {
     let corpus_bytes = sources
         .iter()
         .map(|source| source.bytes.len() as u64)
@@ -1398,14 +1378,20 @@ fn index_corpus(
             .count(),
         parking_places: parking.len(),
     };
-    let graph = forge_graph(&drafts, &overlays, terrain, law)?;
+    let graph = forge_graph(&drafts, &overlays, terrain.as_ref(), law)?;
+    let elevation = terrain.map(|atlas| atlas.receipts).unwrap_or_default();
     let graph_cache = encode_graph(&graph)?;
     let graph_fingerprint = fingerprint(&graph_cache);
-    let parking_cache = serde_json::to_vec_pretty(&ParkingCache {
+    let parking = ParkingCache {
         schema: PARKING_CACHE_SCHEMA,
         places: parking,
-    })?;
+    };
+    let parking_cache = serde_json::to_vec_pretty(&parking)?;
     let parking_fingerprint = fingerprint(&parking_cache);
+    ensure!(
+        config == &project_config(project)? && law == read_graph_law(project)?,
+        "the project changed while preparing the trail network"
+    );
     clear_graph_auxiliaries(project)?;
     write_json_atomic(project.join(CONFLATION_REPORT), &conflated.report)?;
     let bounds = live_bounds(&config.regions).context("live area has no bounds")?;
@@ -1418,7 +1404,7 @@ fn index_corpus(
         inventory,
         vertices: graph.vertices.len(),
         edges: graph.edges.len(),
-        elevation_tiles: terrain.len(),
+        elevation_tiles: elevation.len(),
         raw_paths: sources
             .iter()
             .map(|source| source.raw_relative.clone())
@@ -1436,30 +1422,32 @@ fn index_corpus(
             raw: source.fingerprint.clone(),
         })
         .collect();
+    write_atomic(&project.join(GRAPH_CACHE), &graph_cache)?;
+    // The receipt commits both artifacts. A reader holding either receipt accepts
+    // only those exact bytes, even across an interrupted or concurrent rename.
     write_json_atomic(
         project.join(TRAIL_INDEX),
         &TrailIndex {
-            schema: INDEX_SCHEMA,
+            recipe: CORPUS_RECIPE,
+            law,
             summary: summary.clone(),
             sources: receipts,
-            elevation: terrain
-                .iter()
-                .map(|source| source.receipt.clone())
-                .collect(),
+            elevation,
             parking: parking_fingerprint,
             graph: graph_fingerprint,
         },
     )?;
-    // The binary graph is the workbench commit marker. No GUI can mistake an
-    // interrupted indexing pass for a ready corpus.
-    write_atomic(&project.join(GRAPH_CACHE), &graph_cache)?;
-    Ok(summary)
+    Ok(IndexedCorpus {
+        summary,
+        graph,
+        parking: parking.places,
+    })
 }
 
 fn forge_graph(
     drafts: &[SegmentDraft],
     overlays: &[ContextOverlay],
-    terrain: &[terrain::TerrainSource],
+    terrain: Option<&terrain::TerrainAtlas>,
     law: GraphLaw,
 ) -> Result<WalkGraph> {
     let mut graph = GraphBuilder {
@@ -1469,8 +1457,8 @@ fn forge_graph(
     .build(drafts)
     .context("index live-area trail topology")?;
     apply_context_overlays(&mut graph, overlays);
-    if let Some(atlas) = terrain::TerrainAtlas::decode(terrain)? {
-        trailgen_core::enrich_graph(&mut graph, &atlas, law.enrichment)
+    if let Some(atlas) = terrain {
+        trailgen_core::enrich_graph(&mut graph, atlas, law.enrichment)
             .context("sample live-area topography")?;
     }
     Ok(graph)
@@ -1833,137 +1821,6 @@ fn cached_place(project: &Path, query: &str) -> Result<Option<Place>> {
     }
 }
 
-fn reusable_index(
-    project: &Path,
-    config: &TrailDataConfig,
-    descriptors: Option<&[ProviderDescriptor]>,
-    terrain_expected: bool,
-) -> Result<Option<Summary>> {
-    let index_path = project.join(TRAIL_INDEX);
-    let raw = match fs::read_to_string(&index_path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(err).with_context(|| format!("read trail index {}", index_path.display()));
-        }
-    };
-    let Ok(index) = serde_json::from_str::<TrailIndex>(&raw) else {
-        return Ok(None);
-    };
-    if !index_matches_config(&index, config)
-        || !project.join(GRAPH_CACHE).is_file()
-        || !project.join(CONFLATION_REPORT).is_file()
-    {
-        return Ok(None);
-    }
-    let mut receipts = BTreeSet::new();
-    for receipt in &index.sources {
-        let current = descriptors.and_then(|descriptors| {
-            descriptors
-                .iter()
-                .find(|descriptor| descriptor.id == receipt.provider)
-        });
-        if !config.regions.contains(&receipt.region)
-            || !config.providers.contains(&receipt.provider)
-            || receipt.adapter_revision == 0
-            || current.is_some_and(|descriptor| {
-                receipt.adapter_revision != descriptor.adapter_revision
-                    || receipt.raw_path
-                        != PathBuf::from("sources")
-                            .join(descriptor.id.as_str())
-                            .join(format!("{}.{}", receipt.region.id, descriptor.extension))
-            })
-            || !receipts.insert((receipt.provider.clone(), receipt.region.id.clone()))
-        {
-            return Ok(None);
-        }
-        let bytes = match fs::read(project.join(&receipt.raw_path)) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err).context("read region source receipt"),
-        };
-        if fingerprint(&bytes) != receipt.raw {
-            return Ok(None);
-        }
-    }
-    if receipts.len() != config.regions.len() * config.providers.len() {
-        return Ok(None);
-    }
-    if terrain_expected {
-        let desired = terrain::desired_tiles(&config.regions);
-        if index.elevation.len() != desired.len()
-            || index
-                .elevation
-                .iter()
-                .map(|receipt| receipt.tile)
-                .collect::<Vec<_>>()
-                != desired
-        {
-            return Ok(None);
-        }
-        for receipt in &index.elevation {
-            let bytes = match fs::read(project.join(&receipt.raw_path)) {
-                Ok(bytes) => bytes,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(err).context("read terrain receipt"),
-            };
-            if fingerprint(&bytes) != receipt.raw {
-                return Ok(None);
-            }
-        }
-    } else if !index.elevation.is_empty() {
-        return Ok(None);
-    }
-    let parking_bytes = match fs::read(project.join(PARKING_INDEX)) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).context("read cached parking index"),
-    };
-    if fingerprint(&parking_bytes) != index.parking {
-        return Ok(None);
-    }
-    let graph_bytes = fs::read(project.join(GRAPH_CACHE)).context("read cached trail graph")?;
-    if fingerprint(&graph_bytes) != index.graph {
-        return Ok(None);
-    }
-    let Ok(graph) = decode_graph(&graph_bytes) else {
-        return Ok(None);
-    };
-    if graph.vertices.len() != index.summary.vertices || graph.edges.len() != index.summary.edges {
-        return Ok(None);
-    }
-    Ok(Some(index.summary))
-}
-
-fn index_matches_config(index: &TrailIndex, config: &TrailDataConfig) -> bool {
-    let mut receipts = BTreeSet::new();
-    let lawful_receipts = index.sources.iter().all(|receipt| {
-        config.regions.contains(&receipt.region)
-            && config.providers.contains(&receipt.provider)
-            && receipt.adapter_revision != 0
-            && receipts.insert((receipt.provider.clone(), receipt.region.id.clone()))
-    });
-    let raw_paths = index
-        .sources
-        .iter()
-        .map(|receipt| receipt.raw_path.as_path())
-        .collect::<BTreeSet<_>>();
-    index.schema == INDEX_SCHEMA
-        && index.summary.regions == config.regions
-        && index.summary.providers == config.providers
-        && index.sources.len() == config.regions.len() * config.providers.len()
-        && lawful_receipts
-        && receipts.len() == index.sources.len()
-        && raw_paths.len() == index.sources.len()
-        && raw_paths
-            == index
-                .summary
-                .raw_paths
-                .iter()
-                .map(PathBuf::as_path)
-                .collect()
-}
-
 fn bounds_around(place: &Place, radius_km: f64) -> Result<GeoBounds> {
     validate_radius(radius_km)?;
     let lat_radius = radius_km / 111.32;
@@ -2089,59 +1946,6 @@ pub fn project_config(project: &Path) -> Result<TrailDataConfig> {
     Ok(config)
 }
 
-/// Read the committed trail-index receipt, if this project was surveyed.
-pub fn indexed_summary(project: &Path) -> Result<Option<Summary>> {
-    let path = project.join(TRAIL_INDEX);
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
-    };
-    let Ok(index) = serde_json::from_str::<TrailIndex>(&raw) else {
-        return Ok(None);
-    };
-    if index.schema != INDEX_SCHEMA {
-        return Ok(None);
-    }
-    let config = project_config(project)?;
-    if !index_matches_config(&index, &config) {
-        return Ok(None);
-    }
-    let graph = match fs::metadata(project.join(GRAPH_CACHE)) {
-        Ok(graph) => graph,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).context("inspect cached trail graph"),
-    };
-    if !graph.is_file()
-        || graph.len() != index.graph.bytes
-        || !project.join(CONFLATION_REPORT).is_file()
-    {
-        return Ok(None);
-    }
-    if index.summary.elevation_tiles != index.elevation.len() {
-        return Ok(None);
-    }
-    for receipt in &index.elevation {
-        let bytes = match fs::read(project.join(&receipt.raw_path)) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err).context("read terrain receipt"),
-        };
-        if fingerprint(&bytes) != receipt.raw {
-            return Ok(None);
-        }
-    }
-    let parking = match fs::read(project.join(PARKING_INDEX)) {
-        Ok(parking) => parking,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).context("read cached parking index"),
-    };
-    if fingerprint(&parking) != index.parking {
-        return Ok(None);
-    }
-    Ok(Some(index.summary))
-}
-
 /// Persist the canonical live area without disturbing other project law.
 pub fn configure_project(project: &Path, trail_data: &TrailDataConfig) -> Result<()> {
     validate_config(trail_data)?;
@@ -2149,10 +1953,14 @@ pub fn configure_project(project: &Path, trail_data: &TrailDataConfig) -> Result
     let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let mut config =
         toml::from_str::<toml::Value>(&raw).with_context(|| format!("parse {}", path.display()))?;
-    config
+    let table = config
         .as_table_mut()
-        .context("trailgen.toml root must be a table")?
-        .insert("trail_data".to_owned(), toml::Value::try_from(trail_data)?);
+        .context("trailgen.toml root must be a table")?;
+    let desired = toml::Value::try_from(trail_data)?;
+    if table.get("trail_data") == Some(&desired) {
+        return Ok(());
+    }
+    table.insert("trail_data".to_owned(), desired);
     write_atomic(&path, toml::to_string_pretty(&config)?.as_bytes())
 }
 
@@ -2222,8 +2030,12 @@ fn store_area(project: &Path, bounds: Option<GeoBounds>) -> Result<()> {
     let table = config
         .as_table_mut()
         .context("trailgen.toml root must be a table")?;
-    if let Some(bounds) = bounds {
-        table.insert("area".to_owned(), toml::Value::try_from(bounds)?);
+    let desired = bounds.map(toml::Value::try_from).transpose()?;
+    if table.get("area") == desired.as_ref() {
+        return Ok(());
+    }
+    if let Some(area) = desired {
+        table.insert("area".to_owned(), area);
     } else {
         table.remove("area");
     }
@@ -3073,24 +2885,41 @@ mod tests {
     }
 
     #[test]
-    fn damaged_derived_receipts_are_repaired_without_poisoning_the_project() -> Result<()> {
+    fn rebuilds_from_receipts_and_requires_exact_inputs_before_reuse() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let project = temp.path();
-        fs::write(project.join("trailgen.toml"), "name = 'Harriman'\n")?;
+        let config = project.join("trailgen.toml");
+        fs::write(&config, "name = 'Harriman'\n")?;
         let (surveyor, calls) = fixed_surveyor();
         let first = surveyor.survey(project, "Harriman", 20.0, drop)?;
-        fs::write(project.join(TRAIL_INDEX), b"{")?;
+        let receipt = project.join(TRAIL_INDEX);
+        fs::write(&receipt, b"{")?;
+        let repaired = surveyor.open_corpus(project, true, drop)?;
+        assert_eq!(repaired.summary, first);
 
-        let repaired = surveyor.survey(project, "Harriman", 20.0, drop)?;
+        // The graph was replaced but the matching receipt was never committed.
+        let binary = project.join(GRAPH_CACHE);
+        let mut bytes = fs::read(&binary)?;
+        let last = bytes.last_mut().context("empty graph cache")?;
+        *last ^= 1;
+        fs::write(&binary, bytes)?;
+        assert!(indexed_summary(project)?.is_none());
+        assert_eq!(surveyor.open_corpus(project, true, drop)?.summary, first);
 
-        assert!(!repaired.reused);
-        assert_eq!(calls.get(), 1);
+        fs::write(
+            &config,
+            format!("snap_tolerance_m = 7.0\n{}", fs::read_to_string(&config)?),
+        )?;
+        assert!(indexed_summary(project)?.is_none());
+        assert!(!surveyor.open_corpus(project, true, drop)?.summary.reused);
+        assert!(surveyor.open_corpus(project, true, drop)?.summary.reused);
+
         let artifact = project.join(&first.raw_paths[0]).with_extension("json");
         fs::write(artifact, b"{")?;
-        fs::write(project.join(TRAIL_INDEX), b"{")?;
-
-        surveyor.survey(project, "Harriman", 20.0, drop)?;
-
+        fs::write(receipt, b"{")?;
+        assert!(surveyor.open_corpus(project, true, drop).is_err());
+        assert_eq!(calls.get(), 1);
+        surveyor.refresh(project, drop)?;
         assert_eq!(calls.get(), 2);
         Ok(())
     }

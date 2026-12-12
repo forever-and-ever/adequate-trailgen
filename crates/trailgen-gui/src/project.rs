@@ -82,16 +82,26 @@ impl Project {
         })
     }
 
-    /// Load only the immutable routing corpus. Corpus replacement uses this
-    /// boundary off the event loop before forging its spatial projections.
-    pub fn load_graph(root: &Path) -> Result<Arc<WalkGraph>> {
-        let graph = Arc::new(match read_optional_graph(&root.join(GRAPH_CACHE))? {
-            Some(graph) => graph,
-            None => read_optional_json::<WalkGraph>(&root.join("routes/generated.graph.json"))?
-                .context("project has no trail data")?,
-        });
+    /// Install the graph and parking from a single receipt. Only a project
+    /// outside survey management can carry an independent legacy graph.
+    pub fn load_corpus(
+        root: &Path,
+        managed: bool,
+        offline: bool,
+    ) -> Result<(Arc<WalkGraph>, Vec<trailgen_data::ParkingPlace>)> {
+        let (graph, parking) = if managed {
+            let corpus = trailgen_data::Surveyor::default().open_corpus(root, offline, drop)?;
+            (corpus.graph, corpus.parking)
+        } else {
+            let graph = match read_optional_graph(&root.join(GRAPH_CACHE))? {
+                Some(graph) => graph,
+                None => read_optional_json::<WalkGraph>(&root.join("routes/generated.graph.json"))?
+                    .context("project has no trail data")?,
+            };
+            (graph, Vec::new())
+        };
         ensure!(!graph.vertices.is_empty(), "project has no usable trails");
-        Ok(graph)
+        Ok((Arc::new(graph), parking))
     }
 }
 
