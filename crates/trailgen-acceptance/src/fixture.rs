@@ -30,7 +30,7 @@ pub struct FixtureWorld {
 impl FixtureWorld {
     pub fn raise(testbed: &Testbed) -> Result<Self> {
         let _mini = testbed.write_private("fixtures/mini_network.geojson", MINI_NETWORK)?;
-        let _dense = testbed.write_private("fixtures/dense_network.geojson", dense_network())?;
+        let _dense = testbed.write_private("fixtures/dense_network.geojson", dense_network()?)?;
         let basemap = testbed.private_path("fixtures/basemap.pmtiles")?;
         fixture_basemap(&basemap)?;
         Ok(Self {
@@ -80,6 +80,7 @@ struct FixtureServer {
 
 impl FixtureServer {
     fn raise(socket: PathBuf) -> Result<Self> {
+        let terrain_png = terrain_tile()?;
         let listener = UnixListener::bind(&socket).map_err(|source| Error::Io {
             operation: "bind private fixture provider",
             path: socket.clone(),
@@ -107,7 +108,6 @@ impl FixtureServer {
             thread::Builder::new()
                 .name("trailgen-acceptance-provider".to_owned())
                 .spawn(move || {
-                    let terrain_png = terrain_tile();
                     while !shutdown.load(Ordering::Acquire) {
                         match listener.accept() {
                             Ok((stream, _)) => {
@@ -264,19 +264,21 @@ fn lodge_fault(fault: &Mutex<Option<String>>, detail: String) {
     }
 }
 
-fn terrain_tile() -> Vec<u8> {
+fn terrain_tile() -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     {
         let mut encoder = png::Encoder::new(Cursor::new(&mut bytes), 2, 2);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().expect("static PNG header is valid");
+        let mut writer = encoder
+            .write_header()
+            .map_err(|error| verdict_owned(format!("write terrain PNG header: {error}")))?;
         // Terrarium 128, 100, 0 encodes 100 m.
         writer
             .write_image_data(&[128, 100, 0, 128, 100, 0, 128, 100, 0, 128, 100, 0])
-            .expect("static terrain tile is valid");
+            .map_err(|error| verdict_owned(format!("encode terrain PNG: {error}")))?;
     }
-    bytes
+    Ok(bytes)
 }
 
 fn fixture_basemap(path: &Path) -> Result<()> {
@@ -402,7 +404,7 @@ fn fixture_vector_tile() -> Result<Vec<u8>> {
     .map_err(|error| verdict_owned(format!("encode fixture vector tile: {error}")))
 }
 
-fn dense_network() -> Vec<u8> {
+fn dense_network() -> Result<Vec<u8>> {
     const SIDE: u32 = 10;
     const STEP: f64 = 0.006;
     const WEST: f64 = -105.027;
@@ -440,7 +442,7 @@ fn dense_network() -> Vec<u8> {
         "type": "FeatureCollection",
         "features": features,
     }))
-    .expect("synthetic dense network serializes")
+    .map_err(|error| verdict_owned(format!("encode dense fixture: {error}")))
 }
 
 fn segment(id: &str, a: [f64; 3], b: [f64; 3]) -> serde_json::Value {

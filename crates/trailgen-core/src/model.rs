@@ -378,7 +378,7 @@ impl Provenance {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Vertex {
     pub id: VertexId,
-    pub coord: crate::geo::Coord,
+    pub coord: Coord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub junction: Option<crate::JunctionKey>,
 }
@@ -895,16 +895,13 @@ impl WalkGraph {
     }
 
     #[must_use]
-    pub fn nearest_vertex(&self, coord: crate::geo::Coord) -> Option<VertexId> {
+    pub fn nearest_vertex(&self, coord: Coord) -> Option<VertexId> {
         self.nearest_vertex_with_distance(coord)
             .map(|(vertex, _)| vertex)
     }
 
     #[must_use]
-    pub fn nearest_vertex_with_distance(
-        &self,
-        coord: crate::geo::Coord,
-    ) -> Option<(VertexId, f64)> {
+    pub fn nearest_vertex_with_distance(&self, coord: Coord) -> Option<(VertexId, f64)> {
         self.vertices
             .iter()
             .min_by(|a, b| {
@@ -916,12 +913,12 @@ impl WalkGraph {
     }
 
     #[must_use]
-    pub fn snap_line_edges(&self, line: &crate::geo::LineString) -> Vec<EdgeId> {
+    pub fn snap_line_edges(&self, line: &LineString) -> Vec<EdgeId> {
         self.trace_coverage(line, f64::INFINITY).edges
     }
 
     #[must_use]
-    pub fn trace_coverage(&self, line: &crate::geo::LineString, max_snap_m: f64) -> RouteCoverage {
+    pub fn trace_coverage(&self, line: &LineString, max_snap_m: f64) -> RouteCoverage {
         let edge_index = edge_spatial_index(self.edges.iter());
         let mut anchors = Vec::new();
         let mut gaps = Vec::new();
@@ -1026,7 +1023,7 @@ impl WalkGraph {
     fn collapse_shadow_anchors(
         &self,
         anchors: &mut Vec<SnapAnchor>,
-        line: &crate::geo::LineString,
+        line: &LineString,
         max_snap_m: f64,
     ) {
         if !max_snap_m.is_finite() {
@@ -1058,7 +1055,11 @@ impl WalkGraph {
             return (Vec::new(), Vec::new());
         };
         let first_id = first_anchor.edge;
-        let Some(first) = self.edges.get(first_id.0) else {
+        let Some(mut at) = self
+            .edges
+            .get(first_id.0)
+            .and_then(|edge| edge.traverse(first_anchor.entry))
+        else {
             return (
                 Vec::new(),
                 vec![DisconnectedSpan {
@@ -1069,22 +1070,7 @@ impl WalkGraph {
                 }],
             );
         };
-        let start = first_anchor.entry;
-        if first.traverse(start).is_none() {
-            return (
-                Vec::new(),
-                vec![DisconnectedSpan {
-                    from_segment: first_anchor.route_segment,
-                    to_segment: first_anchor.route_segment,
-                    before: first_id,
-                    after: first_id,
-                }],
-            );
-        }
         let mut edges = vec![first_id];
-        let mut at = first
-            .traverse(start)
-            .expect("start was filtered as traversable");
         let mut previous = first_id;
         let mut previous_anchor = first_anchor;
         let mut disconnected = Vec::new();
@@ -1100,7 +1086,7 @@ impl WalkGraph {
                 previous_anchor = *anchor;
                 continue;
             }
-            let Some(connector) =
+            let Some((connector, exit)) =
                 self.shortest_connector(at, previous, target, anchor.entry, anchor.budget_m)
             else {
                 self.record_disconnection(&mut disconnected, previous_anchor, *anchor);
@@ -1115,23 +1101,10 @@ impl WalkGraph {
                 previous_anchor = *anchor;
                 continue;
             };
-            for edge_id in connector {
-                at = self.edges[edge_id.0]
-                    .traverse(at)
-                    .expect("connector reconstruction preserves direction");
-                previous = edge_id;
-                edges.push(edge_id);
-            }
-            if at == anchor.entry
-                && self.turn_allowed(Some(previous), at, target)
-                && let Some(next) = self.edges[target.0].traverse(at)
-            {
-                edges.push(target);
-                previous = target;
-                at = next;
-            } else {
-                self.record_disconnection(&mut disconnected, previous_anchor, *anchor);
-            }
+            edges.extend(connector);
+            edges.push(target);
+            previous = target;
+            at = exit;
             previous_anchor = *anchor;
         }
         (edges, disconnected)
@@ -1180,7 +1153,7 @@ impl WalkGraph {
         target: EdgeId,
         target_entry: VertexId,
         max_distance_m: f64,
-    ) -> Option<Vec<EdgeId>> {
+    ) -> Option<(Vec<EdgeId>, VertexId)> {
         let origin = WalkState {
             at: from,
             previous: Some(previous),
@@ -1201,7 +1174,7 @@ impl WalkGraph {
             }
             if state.at == target_entry
                 && self.turn_allowed(state.previous, state.at, target)
-                && self.edges[target.0].traverse(state.at).is_some()
+                && let Some(exit) = self.edges[target.0].traverse(state.at)
             {
                 let mut path = Vec::new();
                 let mut cursor = state;
@@ -1211,7 +1184,7 @@ impl WalkGraph {
                     cursor = prior;
                 }
                 path.reverse();
-                return Some(path);
+                return Some((path, exit));
             }
             for edge_id in self.adjacency.get(state.at.0)?.iter().copied() {
                 if edge_id == target || !self.turn_allowed(state.previous, state.at, edge_id) {
@@ -1243,12 +1216,12 @@ impl WalkGraph {
     }
 
     #[must_use]
-    pub fn nearest_edge(&self, coord: crate::geo::Coord) -> Option<EdgeId> {
+    pub fn nearest_edge(&self, coord: Coord) -> Option<EdgeId> {
         self.nearest_edge_with_distance(coord).map(|(edge, _)| edge)
     }
 
     #[must_use]
-    pub fn nearest_edge_with_distance(&self, coord: crate::geo::Coord) -> Option<(EdgeId, f64)> {
+    pub fn nearest_edge_with_distance(&self, coord: Coord) -> Option<(EdgeId, f64)> {
         self.project_onto_edge(coord)
             .map(|projection| (projection.edge, projection.distance_m))
     }
@@ -1271,11 +1244,7 @@ impl WalkGraph {
     }
 
     #[must_use]
-    pub fn snapped_line_start(
-        &self,
-        line: &crate::geo::LineString,
-        edges: &[EdgeId],
-    ) -> Option<VertexId> {
+    pub fn snapped_line_start(&self, line: &LineString, edges: &[EdgeId]) -> Option<VertexId> {
         let first = self.edges.get(edges.first()?.0)?;
         let line_start = line.start();
         [first.a, first.b]

@@ -23,21 +23,19 @@ pub fn encode_graph(graph: &WalkGraph) -> Result<Vec<u8>> {
 }
 
 pub fn decode_graph(bytes: &[u8]) -> Result<WalkGraph> {
-    let Some((header, body)) = bytes.split_at_checked(MAGIC.len() + size_of::<u16>()) else {
+    let Some((header, body)) = bytes.split_first_chunk::<{ MAGIC.len() + size_of::<u16>() }>()
+    else {
         return Err(TrailgenError::InvalidData(
             "graph cache header is truncated".to_owned(),
         ));
     };
-    if &header[..MAGIC.len()] != MAGIC {
+    let [signature @ .., low, high] = header;
+    if signature != MAGIC {
         return Err(TrailgenError::InvalidData(
             "graph cache has the wrong format signature".to_owned(),
         ));
     }
-    let format = u16::from_le_bytes(
-        header[MAGIC.len()..]
-            .try_into()
-            .expect("header length was checked"),
-    );
+    let format = u16::from_le_bytes([*low, *high]);
     if format != GRAPH_FORMAT {
         return Err(TrailgenError::InvalidData(format!(
             "graph cache format {format} is unsupported"

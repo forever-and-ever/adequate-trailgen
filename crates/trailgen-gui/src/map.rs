@@ -7,8 +7,8 @@ use crate::{
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 use eternalist_cartography::{Camera, Envelope, Frame, World, lon_lat, wrapped_delta};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
-    sync::{Mutex, OnceLock},
 };
 pub use trailgen_contract::TrailColoring;
 use trailgen_core::{
@@ -41,12 +41,10 @@ pub fn candidate_color(ordinal: usize, selected: bool) -> Color32 {
             0.72,
             0.17,
         );
-        static PALETTE: OnceLock<Mutex<ColorCycle>> = OnceLock::new();
-        PALETTE
-            .get_or_init(|| Mutex::new(ColorCycle::new(LAW)))
-            .lock()
-            .expect("candidate palette lock poisoned")
-            .color(ordinal)
+        thread_local! {
+            static PALETTE: RefCell<ColorCycle> = RefCell::new(ColorCycle::new(LAW));
+        }
+        PALETTE.with_borrow_mut(|colors| colors.color(ordinal))
     }
 }
 
@@ -150,6 +148,10 @@ pub const fn coloring_shader_code(coloring: TrailColoring) -> u32 {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "graph, support and camera boundaries admit only finite coordinates"
+)]
 pub fn project_world(coord: Coord) -> World {
     World::from_lon_lat(coord.lon, coord.lat).expect("trail coordinate must be finite")
 }
@@ -510,12 +512,13 @@ fn legend_row(
     let from = pos2(rect.left() + 2.0, rect.center().y);
     let to = pos2(rect.left() + 24.0, rect.center().y);
     if let Some(mark) = mark {
-        paint_trail_tube_style(
+        let _length = paint_trail_tube_at(
             ui.painter(),
             &[from, to],
             TrailSalience::Context.width(),
             color,
             mark,
+            0.0,
             stepped,
         );
     } else {
@@ -618,14 +621,10 @@ fn candidate_chains(graph: &WalkGraph, routes: &[Route], identities: &[usize]) -
     let mut occurrence = 0;
     for (slot, route) in routes.iter().enumerate() {
         let color = candidate_color(identities[slot], false);
-        let mut at = route.start;
         let mut draft = None::<OverlayDraft>;
-        for edge_id in &route.edges {
-            let edge = &graph.edges[edge_id.0];
-            let next = edge
-                .traverse(at)
-                .expect("candidate edge must remain traversable");
-            let owner = crown[edge_id];
+        for step in route.steps(graph) {
+            let edge = step.edge;
+            let owner = crown[&edge.id];
             if owner.slot == slot && owner.occurrence == occurrence {
                 let style = OverlayStyle {
                     color,
@@ -641,32 +640,25 @@ fn candidate_chains(graph: &WalkGraph, routes: &[Route], identities: &[usize]) -
                     ),
                     access: edge.attr.access,
                 };
-                let points = edge
-                    .oriented_geometry(at)
-                    .points
-                    .iter()
-                    .copied()
-                    .map(world_from_coord)
-                    .collect::<Vec<_>>();
+                let points = step.points().map(world_from_coord);
                 if let Some(run) = &mut draft
-                    && run.endpoints[1] == at.0
-                    && degree[at.0] == 2
+                    && run.endpoints[1] == step.from.0
+                    && degree[step.from.0] == 2
                     && run.style.same_visual_law(style)
                 {
-                    run.points.extend(points.into_iter().skip(1));
-                    run.endpoints[1] = next.0;
+                    run.points.extend(points.skip(1));
+                    run.endpoints[1] = step.to.0;
                 } else {
                     seal_overlay(&mut draft, &mut chains);
                     draft = Some(OverlayDraft {
-                        endpoints: [at.0, next.0],
-                        points,
+                        endpoints: [step.from.0, step.to.0],
+                        points: points.collect(),
                         style,
                     });
                 }
             } else {
                 seal_overlay(&mut draft, &mut chains);
             }
-            at = next;
             occurrence += 1;
         }
         seal_overlay(&mut draft, &mut chains);
@@ -771,14 +763,13 @@ fn weave_cadence(vertex_count: usize, edges: &mut [WorldEdge]) {
                 continue;
             }
             datums[root] = Some(0.0);
-            let mut frontier = vec![root];
-            while let Some(vertex) = frontier.pop() {
-                let datum = datums[vertex].expect("frontier vertices own cadence datums");
+            let mut frontier = vec![(root, 0.0)];
+            while let Some((vertex, datum)) = frontier.pop() {
                 for edge_id in adjacency[vertex].iter().copied() {
-                    if edges[edge_id].mark != mark || edges[edge_id].lineage.is_some() {
+                    let edge = &mut edges[edge_id];
+                    if edge.mark != mark || edge.lineage.is_some() {
                         continue;
                     }
-                    let edge = &edges[edge_id];
                     let [a, b] = edge.endpoints;
                     let other = if vertex == a {
                         b
@@ -786,21 +777,23 @@ fn weave_cadence(vertex_count: usize, edges: &mut [WorldEdge]) {
                         assert_eq!(vertex, b, "cadence adjacency must remain incident");
                         a
                     };
-                    if datums[other].is_none() {
-                        datums[other] = Some(datum + edge.length_world);
-                        edges[edge_id].lineage = Some(CadenceLineage::Stem {
+                    let Some(other_datum) = datums[other] else {
+                        let next = datum + edge.length_world;
+                        datums[other] = Some(next);
+                        frontier.push((other, next));
+                        edge.lineage = Some(CadenceLineage::Stem {
                             datum_world: datum,
                             reverse: vertex == b,
                         });
-                        frontier.push(other);
-                    } else {
-                        edges[edge_id].lineage = Some(CadenceLineage::Chord {
-                            endpoint_datums_world: [
-                                datums[a].expect("chord endpoint a owns a cadence datum"),
-                                datums[b].expect("chord endpoint b owns a cadence datum"),
-                            ],
-                        });
-                    }
+                        continue;
+                    };
+                    edge.lineage = Some(CadenceLineage::Chord {
+                        endpoint_datums_world: if vertex == a {
+                            [datum, other_datum]
+                        } else {
+                            [other_datum, datum]
+                        },
+                    });
                 }
             }
         }
@@ -816,28 +809,27 @@ pub fn paint_route(
     color: Color32,
     coloring: TrailColoring,
 ) {
-    let mut at = route.start;
+    let frame = Frame::new(view, rect);
     let mut strokes = Vec::with_capacity(route.edges.len());
-    for edge_id in &route.edges {
-        let edge = &graph.edges[edge_id.0];
-        let line = edge.oriented_geometry(at);
-        let world = line
-            .points
-            .iter()
-            .copied()
-            .map(world_from_coord)
-            .collect::<Vec<_>>();
+    for step in route.steps(graph) {
+        let edge = step.edge;
+        let mut length_world = 0.0;
+        let mut previous = None;
+        let points = step
+            .points()
+            .map(|coord| {
+                let world = project_world(coord);
+                if let Some(prior) = previous.replace(world.xy()) {
+                    length_world += world_distance(prior, world.xy());
+                }
+                frame.screen_at(world)
+            })
+            .collect();
         annex_selected_stroke(
             &mut strokes,
             SelectedStroke {
-                length_world: world_polyline_length(&world),
-                points: world
-                    .into_iter()
-                    .map(|world| {
-                        Frame::new(view, rect)
-                            .screen_at(World::new(world).expect("finite route geometry"))
-                    })
-                    .collect(),
+                length_world,
+                points,
                 color: trail_hue(
                     coloring,
                     color,
@@ -856,9 +848,6 @@ pub fn paint_route(
                 stepped: edge.attr.way_kind == WayKind::Steps,
             },
         );
-        at = edge
-            .traverse(at)
-            .expect("validated route edge must be traversable");
     }
     paint_selected_strokes(painter, &strokes, view);
 }
@@ -968,7 +957,6 @@ fn paint_selected_strokes(painter: &Painter, strokes: &[SelectedStroke], view: C
             width,
             TubeStyle {
                 color: stroke.color,
-                mark: stroke.mark,
                 step_spacing: stroke.stepped.then_some(cell_points),
             },
             pattern,
@@ -1004,28 +992,6 @@ fn trail_lattice_pattern(
     }
 }
 
-fn paint_trail_tube_style(
-    painter: &Painter,
-    points: &[Pos2],
-    width: f32,
-    color: Color32,
-    mark: TrailMark,
-    stepped: bool,
-) {
-    let _length = paint_trail_tube_pattern(
-        painter,
-        points,
-        width,
-        TubeStyle {
-            color,
-            mark,
-            step_spacing: stepped.then_some(width * 1.35),
-        },
-        trail_pattern(mark, width, trail_core_width(width)),
-        0.0,
-    );
-}
-
 pub fn paint_trail_tube_at(
     painter: &Painter,
     points: &[Pos2],
@@ -1042,7 +1008,6 @@ pub fn paint_trail_tube_at(
         width,
         TubeStyle {
             color,
-            mark,
             step_spacing: stepped.then_some(width * 1.35),
         },
         trail_pattern(mark, width, core_width),
@@ -1053,7 +1018,6 @@ pub fn paint_trail_tube_at(
 #[derive(Clone, Copy)]
 struct TubeStyle {
     color: Color32,
-    mark: TrailMark,
     step_spacing: Option<f32>,
 }
 
@@ -1080,7 +1044,7 @@ fn paint_trail_tube_pattern(
         let mut shapes = Vec::new();
         pattern.tessellate(
             points.iter().copied(),
-            trail_core(style.mark, width).expect("patterned trails own a core"),
+            trail_core(width),
             datum,
             f32::INFINITY,
             &mut shapes,
@@ -1106,13 +1070,11 @@ pub fn trail_core_width(width: f32) -> f32 {
     (width * 0.30).max(1.2)
 }
 
-fn trail_core(mark: TrailMark, width: f32) -> Option<Stroke> {
-    mark.patterned().then(|| {
-        Stroke::new(
-            trail_core_width(width),
-            Color32::from_rgb(20, 19, 17).gamma_multiply(0.5),
-        )
-    })
+fn trail_core(width: f32) -> Stroke {
+    Stroke::new(
+        trail_core_width(width),
+        Color32::from_rgb(20, 19, 17).gamma_multiply(0.5),
+    )
 }
 
 pub fn trail_pattern(mark: TrailMark, width: f32, core_width: f32) -> Option<cadence::Pattern> {
@@ -1339,12 +1301,12 @@ pub fn frailest_standing(
 fn world_polyline_length(points: &[[f64; 2]]) -> f64 {
     points
         .windows(2)
-        .map(|window| {
-            let dx = wrapped_delta(window[1][0], window[0][0]);
-            let dy = window[1][1] - window[0][1];
-            dx.hypot(dy)
-        })
+        .map(|pair| world_distance(pair[0], pair[1]))
         .sum()
+}
+
+fn world_distance(a: [f64; 2], b: [f64; 2]) -> f64 {
+    wrapped_delta(b[0], a[0]).hypot(b[1] - a[1])
 }
 
 fn same_world(left: [f64; 2], right: [f64; 2]) -> bool {

@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::HashSet,
-    fmt::Write as _,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -464,25 +463,19 @@ impl SavedTrail {
             "candidate `{}` is not a legal graph walk",
             route.name
         );
-        let mut at = route.start;
         let legs = route
-            .edges
-            .iter()
-            .map(|edge_id| {
-                let edge = &graph.edges[edge_id.0];
-                let leg = TrailLeg {
-                    geometry: edge.oriented_geometry(at),
+            .steps(graph)
+            .map(|step| {
+                let edge = step.edge;
+                TrailLeg {
+                    geometry: edge.oriented_geometry(step.from),
                     way_kind: edge.attr.way_kind,
                     standing: edge.attr.standing,
                     marking: edge.attr.marking,
                     terrain: edge.attr.terrain,
                     surface: edge.attr.surface.clone(),
                     access: edge.attr.access,
-                };
-                at = edge
-                    .traverse(at)
-                    .expect("validated route edge must be traversable");
-                leg
+                }
             })
             .collect::<Arc<[_]>>();
         ensure!(!legs.is_empty(), "cannot save an empty candidate");
@@ -885,14 +878,7 @@ fn trail_id(legs: &[TrailLeg]) -> TrailId {
             hash.update(point.ele.map_or(u64::MAX, f64::to_bits).to_le_bytes());
         }
     }
-    TrailId(
-        hash.finalize()[..12]
-            .iter()
-            .fold(String::with_capacity(24), |mut identity, byte| {
-                write!(identity, "{byte:02x}").expect("write trail identity");
-                identity
-            }),
-    )
+    TrailId(trailgen_data::hex_digest(&hash.finalize()[..12]))
 }
 
 fn read_optional<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
@@ -929,7 +915,7 @@ mod tests {
             .solve(
                 SearchParams::default(),
                 &graph,
-                trailgen_core::VertexId(0),
+                VertexId(0),
                 &constraints,
                 1,
             )

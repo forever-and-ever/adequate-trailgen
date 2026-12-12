@@ -13,11 +13,12 @@ use eternalist_apps::{
 use eternalist_cartography::{Frame, World, Zoom};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::RefCell,
     collections::HashSet,
     fs,
     io::Cursor,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -201,13 +202,13 @@ struct LineChunk {
 
 #[derive(Clone, Copy, Debug)]
 struct Sample {
-    world: [f64; 2],
+    world: World,
     arc: f64,
 }
 
 impl Sample {
     fn screen_at(self, frame: Frame) -> Pos2 {
-        frame.screen_at(World::new(self.world).expect("finite civic boundary"))
+        frame.screen_at(self.world)
     }
 }
 
@@ -310,15 +311,11 @@ impl CivicAreas {
 
     pub fn pulse(&mut self, ctx: &egui::Context, drain: &mut Drain) -> Option<String> {
         while let Some(event) = drain.receive(&self.catalog.events) {
-            let CompletionEvent::Ready {
-                serial,
-                suggestions,
-            } = event;
-            if serial == self.lookup_serial {
-                self.suggestions = suggestions;
-                self.suggestion_pick = self
-                    .suggestion_pick
-                    .min(self.suggestions.len().saturating_sub(1));
+            if event.serial == self.lookup_serial {
+                match event.suggestions {
+                    Ok(suggestions) => self.suggestions = suggestions,
+                    Err(message) => self.alarm = Some(message),
+                }
             }
         }
         let mut alarm = self.alarm.take();
@@ -373,6 +370,7 @@ impl CivicAreas {
     }
 
     pub fn dismiss_suggestions(&mut self) {
+        self.lookup_serial = self.lookup_serial.saturating_add(1);
         self.suggestions.clear();
         self.suggestion_pick = 0;
     }
@@ -403,27 +401,30 @@ impl CivicAreas {
     }
 
     pub fn lookup(&mut self, project_anchor: Coord) {
+        self.dismiss_suggestions();
         let query = normalize(&self.query);
-        if query.chars().filter(|char| char.is_alphanumeric()).count() < 2 {
-            self.lookup_serial = self.lookup_serial.saturating_add(1);
-            self.suggestions.clear();
-            self.suggestion_pick = 0;
-            return;
+        if query
+            .chars()
+            .filter(|char| char.is_alphanumeric())
+            .take(2)
+            .count()
+            == 2
+            && !self
+                .catalog
+                .lookup(self.lookup_serial, query, project_anchor)
+        {
+            self.alarm = Some("Civic search is unavailable.".to_owned());
         }
-        self.lookup_serial = self.lookup_serial.saturating_add(1);
-        self.suggestion_pick = 0;
-        self.catalog
-            .lookup(self.lookup_serial, query, project_anchor);
     }
 
     pub fn add(&mut self, record: CivicRecord) -> AddOutcome {
+        self.query.clear();
+        self.dismiss_suggestions();
         if let Some(slot) = self
             .rows
             .iter()
             .position(|row| row.record.key == record.key)
         {
-            self.query.clear();
-            self.suggestions.clear();
             return AddOutcome::Existing(slot);
         }
         self.generation = self.generation.saturating_add(1);
@@ -439,8 +440,6 @@ impl CivicAreas {
             generation,
         });
         self.scribe.mark();
-        self.query.clear();
-        self.suggestions.clear();
         AddOutcome::Added(self.rows.len() - 1)
     }
 
@@ -531,11 +530,9 @@ struct CompletionCommand {
     anchor: Coord,
 }
 
-enum CompletionEvent {
-    Ready {
-        serial: u64,
-        suggestions: Vec<CivicRecord>,
-    },
+struct CompletionEvent {
+    serial: u64,
+    suggestions: Result<Vec<CivicRecord>, String>,
 }
 
 impl CatalogForge {
@@ -546,11 +543,15 @@ impl CatalogForge {
         let thread = thread::Builder::new()
             .name("civic-catalog".to_owned())
             .spawn(move || {
-                let catalog = Catalog::decode().expect("bundled civic catalog must decode");
+                let catalog = Catalog::decode()
+                    .map_err(|err| format!("Could not read the civic catalog: {err:#}"));
                 while let Ok(job) = jobs.recv() {
-                    let suggestions = catalog.search(&job.query, job.anchor);
+                    let suggestions = catalog
+                        .as_ref()
+                        .map(|catalog| catalog.search(&job.query, job.anchor))
+                        .map_err(Clone::clone);
                     if publish
-                        .send(CompletionEvent::Ready {
+                        .send(CompletionEvent {
                             serial: job.serial,
                             suggestions,
                         })
@@ -569,13 +570,13 @@ impl CatalogForge {
         })
     }
 
-    fn lookup(&self, serial: u64, query: String, anchor: Coord) {
+    fn lookup(&self, serial: u64, query: String, anchor: Coord) -> bool {
         let command = CompletionCommand {
             serial,
             query,
             anchor,
         };
-        let _latest = self.commands.offer(command);
+        self.commands.offer(command).is_ok()
     }
 }
 
@@ -1068,20 +1069,17 @@ impl CivicArea {
 
 fn prepare_ring(coords: &[Coord]) -> Result<PreparedRing> {
     ensure!(coords.len() >= 3, "civic ring has fewer than three points");
-    let worlds = coords
-        .iter()
-        .copied()
-        .map(map::world_from_coord)
-        .collect::<Vec<_>>();
     let mut total = 0.0;
-    let mut fine = Vec::with_capacity(worlds.len());
-    for (slot, world) in worlds.iter().copied().enumerate() {
-        if slot > 0 {
-            total += distance(worlds[slot - 1], world);
+    let mut fine = Vec::<Sample>::with_capacity(coords.len());
+    for coord in coords {
+        let world =
+            World::from_lon_lat(coord.lon, coord.lat).context("non-finite civic boundary")?;
+        if let Some(prev) = fine.last() {
+            total += distance(prev.world.xy(), world.xy());
         }
         fine.push(Sample { world, arc: total });
     }
-    total += distance(worlds[worlds.len() - 1], worlds[0]);
+    total += distance(fine[fine.len() - 1].world.xy(), fine[0].world.xy());
     ensure!(total.is_normal(), "civic ring has no length");
     let middle = simplify_ring(&fine, 2.5e-8);
     let coarse = simplify_ring(&middle, 3.0e-7);
@@ -1096,16 +1094,16 @@ fn simplify_ring(samples: &[Sample], tolerance: f64) -> Vec<Sample> {
     if samples.len() <= 4 {
         return samples.to_vec();
     }
-    let (west, _) = samples
-        .iter()
-        .enumerate()
-        .min_by(|left, right| left.1.world[0].total_cmp(&right.1.world[0]))
-        .expect("nonempty ring");
-    let (east, _) = samples
-        .iter()
-        .enumerate()
-        .max_by(|left, right| left.1.world[0].total_cmp(&right.1.world[0]))
-        .expect("nonempty ring");
+    let (mut west, mut east) = (0, 0);
+    for (slot, sample) in samples.iter().enumerate().skip(1) {
+        let x = sample.world.xy()[0];
+        if x.total_cmp(&samples[west].world.xy()[0]).is_lt() {
+            west = slot;
+        }
+        if x.total_cmp(&samples[east].world.xy()[0]).is_ge() {
+            east = slot;
+        }
+    }
     if west == east {
         return samples.to_vec();
     }
@@ -1153,9 +1151,9 @@ fn simplify_open(samples: &[Sample], tolerance: f64) -> Vec<Sample> {
         let mut farthest = None;
         for slot in start + 1..end {
             let distance2 = segment_distance2(
-                samples[slot].world,
-                samples[start].world,
-                samples[end].world,
+                samples[slot].world.xy(),
+                samples[start].world.xy(),
+                samples[end].world.xy(),
             );
             if farthest.is_none_or(|(_, prior)| distance2 > prior) {
                 farthest = Some((slot, distance2));
@@ -1206,7 +1204,7 @@ fn chunk_ring(samples: &[Sample], total: f64) -> PreparedLevel {
         let samples: Arc<[Sample]> = closed[start..=end].into();
         let mut bounds = WorldBounds::EMPTY;
         for sample in samples.iter() {
-            bounds.admit(sample.world);
+            bounds.admit(sample.world.xy());
         }
         chunks.push(LineChunk { samples, bounds });
         start = end;
@@ -1380,12 +1378,10 @@ fn paint_hatches(
 }
 
 fn civic_color(ordinal: usize) -> Color32 {
-    static PALETTE: OnceLock<Mutex<ColorCycle>> = OnceLock::new();
-    PALETTE
-        .get_or_init(|| Mutex::new(ColorCycle::new(CIVIC_COLORS)))
-        .lock()
-        .expect("civic palette lock poisoned")
-        .color(ordinal)
+    thread_local! {
+        static PALETTE: RefCell<ColorCycle> = RefCell::new(ColorCycle::new(CIVIC_COLORS));
+    }
+    PALETTE.with_borrow_mut(|colors| colors.color(ordinal))
 }
 
 fn civic_ink(color: Color32) -> Color32 {

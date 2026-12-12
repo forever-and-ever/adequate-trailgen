@@ -227,7 +227,7 @@ fn project_source_incidence(
         .flatten()
         .filter(|(key, _)| source_incidence.contains(*key))
         .map(|(key, coord)| {
-            let projection = project_onto_line(coord, &preferred.geometry);
+            let projection = project_onto_line(coord, &preferred.geometry)?;
             (projection.distance_m <= tolerance_m).then(|| IncidenceTransfer {
                 draft: preferred_index,
                 key: key.clone(),
@@ -237,7 +237,7 @@ fn project_source_incidence(
         .collect()
 }
 
-fn project_onto_line(point: Coord, line: &LineString) -> LineProjection {
+fn project_onto_line(point: Coord, line: &LineString) -> Option<LineProjection> {
     let mut traversed_m = 0.0;
     line.points
         .windows(2)
@@ -259,7 +259,6 @@ fn project_onto_line(point: Coord, line: &LineString) -> LineProjection {
                 .total_cmp(&right.distance_m)
                 .then_with(|| left.along_m.total_cmp(&right.along_m))
         })
-        .expect("line strings contain at least one segment")
 }
 
 fn seat_source_incidence(

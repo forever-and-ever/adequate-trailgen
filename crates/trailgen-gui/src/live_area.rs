@@ -121,8 +121,7 @@ impl RegionHandles {
                 let pointer = (pointer - drag.grab).clamp(canvas.min, canvas.max);
                 drag.preview = move_corner(viewport, canvas, drag.before, drag.corner, pointer);
             }
-            if released {
-                let drag = self.drag.take().expect("captured area handle exists");
+            if released && let Some(drag) = self.drag.take() {
                 if drag.preview == drag.before {
                     return ResizeEvent::None;
                 }

@@ -6,7 +6,7 @@ use super::{
     TrailDataConfig, TrailIndex, WalkGraph, decode_graph, fingerprint, project_config,
     read_graph_law, terrain,
 };
-use super::{TopographicTile, hex};
+use super::{TopographicTile, hex_digest};
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -85,7 +85,7 @@ fn topographic_identity(index: &TrailIndex) -> String {
         identity.update(receipt.tile.y.to_le_bytes());
         identity.update(receipt.raw.sha256.as_bytes());
     }
-    hex(&identity.finalize())
+    hex_digest(&identity.finalize())
 }
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {

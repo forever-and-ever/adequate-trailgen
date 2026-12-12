@@ -68,16 +68,79 @@ version = "0.10.0"
 version = "0.10.0"
 
 [workspace.lints.rust]
+warnings = "deny"
+elided_lifetimes_in_paths = "deny"
+unexpected_cfgs = "deny"
 unsafe_code = "forbid"
+unused_crate_dependencies = "deny"
+unused_lifetimes = "deny"
+unused_qualifications = "deny"
+
+# House policy: a discard is a defect only where `#[must_use]` declares an
+# obligation, which `warnings` enforces through `unused_must_use`.
+unused_results = "allow"
+
+# House policy: Unicode identifier appearance is not a human-legibility gate.
+confusable_idents = "allow"
+mixed_script_confusables = "allow"
+uncommon_codepoints = "allow"
+
+[workspace.lints.rustdoc]
+bare_urls = "deny"
+broken_intra_doc_links = "deny"
 
 [workspace.lints.clippy]
-all = { level = "deny", priority = -1 }
+all = { level = "deny", priority = -2 }
 pedantic = { level = "deny", priority = -1 }
-nursery = { level = "warn", priority = -1 }
-cargo = { level = "warn", priority = -1 }
+cargo = { level = "deny", priority = -3 }
+# Keep the nursery checks already enforced by the pinned fleet compiler.
+nursery = { level = "deny", priority = -4 }
+
+# Product crates share domain names across modules and expose the workbench
+# to each other. The supported user contract is the app and its CLI.
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
-multiple_crate_versions = "allow"
+
+# House policy: line and parameter counts are not complexity measures.
 too_many_arguments = "allow"
 too_many_lines = "allow"
+
+# House policy: lexical appearance is not structural correctness.
+disallowed_names = "allow"
+enum_variant_names = "allow"
+similar_names = "allow"
+struct_field_names = "allow"
+upper_case_acronyms = "allow"
+
+# House policy: source linting cannot adjudicate transitive convergence.
+multiple_crate_versions = "allow"
+
+# House policy: `#[must_use]` declares an obligation; blanket annotation
+# erases the signal.
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+
+dbg_macro = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+allow_attributes_without_reason = "deny"
+
+[workspace.metadata.rust-starter]
+format_command = ["cargo", "fmt", "--all", "--check"]
+clippy_command = ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--all-features"]
+test_command = ["cargo", "test", "--locked", "--workspace", "--all-targets", "--all-features"]
+doc_command = ["cargo", "doc", "--locked", "--workspace", "--all-features", "--no-deps"]
+canonicalize_commands = [
+    ["cargo", "fix", "--locked", "--workspace", "--all-targets", "--all-features", "--allow-dirty", "--allow-staged"],
+    ["cargo", "clippy", "--fix", "--locked", "--workspace", "--all-targets", "--all-features", "--allow-dirty", "--allow-staged"],
+    ["cargo", "fmt", "--all"],
+]
+
+[workspace.metadata.rust-starter.source_files]
+max_lines = 3000
+include = ["**/*.rs", "*.rs"]
+exclude = []

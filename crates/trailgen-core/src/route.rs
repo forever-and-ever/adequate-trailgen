@@ -1,7 +1,7 @@
 use crate::constraints::{ConstraintVerdict, LoopConstraints};
-use crate::geo::LineString;
+use crate::geo::{Coord, LineString};
 use crate::model::{
-    Access, CrossingKind, EdgeAttr, EdgeId, GradeDistribution, Terrain, VertexId, WalkGraph,
+    Access, CrossingKind, Edge, EdgeAttr, EdgeId, GradeDistribution, Terrain, VertexId, WalkGraph,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -61,28 +61,75 @@ impl Route {
         route_score(&self.metrics, &self.verdict)
     }
 
+    /// Traverse the already-bound route without copying its edge geometries.
+    /// The graph must be the one on which the route was realized.
+    pub fn steps<'a>(&'a self, graph: &'a WalkGraph) -> impl Iterator<Item = RouteStep<'a>> {
+        directed_steps(graph, self.start, &self.edges)
+    }
+
     #[must_use]
     pub fn geometry(&self, graph: &WalkGraph) -> LineString {
-        let mut at = self.start;
-        let mut previous = None;
         let mut points = Vec::new();
-        for edge_id in &self.edges {
-            assert!(
-                graph.turn_allowed(previous, at, *edge_id),
-                "route turn must be legal"
-            );
-            let edge = &graph.edges[edge_id.0];
-            let line = edge.oriented_geometry(at);
-            if points.is_empty() {
-                points.extend(line.points.iter().copied());
-            } else {
-                points.extend(line.points.iter().skip(1).copied());
-            }
-            at = edge.traverse(at).expect("route edge must be traversable");
-            previous = Some(*edge_id);
+        for step in legal_steps(graph, self.start, &self.edges) {
+            points.extend(step.points().skip(usize::from(!points.is_empty())));
         }
         LineString::unchecked(points)
     }
+}
+
+/// An edge in the direction a route uses it.
+#[derive(Clone, Copy)]
+pub struct RouteStep<'a> {
+    pub edge: &'a Edge,
+    pub from: VertexId,
+    pub to: VertexId,
+}
+
+impl<'a> RouteStep<'a> {
+    pub fn points(self) -> impl Iterator<Item = Coord> + 'a {
+        let mut points = self.edge.geometry.points.iter().copied();
+        let forward = self.from == self.edge.a;
+        std::iter::from_fn(move || {
+            if forward {
+                points.next()
+            } else {
+                points.next_back()
+            }
+        })
+    }
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "a bound route is a directed walk on its own graph"
+)]
+fn directed_steps<'a>(
+    graph: &'a WalkGraph,
+    start: VertexId,
+    edges: &'a [EdgeId],
+) -> impl Iterator<Item = RouteStep<'a>> {
+    let mut at = start;
+    edges.iter().map(move |id| {
+        let edge = &graph.edges[id.0];
+        let from = at;
+        at = edge.traverse(from).expect("route edge must be traversable");
+        RouteStep { edge, from, to: at }
+    })
+}
+
+fn legal_steps<'a>(
+    graph: &'a WalkGraph,
+    start: VertexId,
+    edges: &'a [EdgeId],
+) -> impl Iterator<Item = RouteStep<'a>> {
+    let mut previous = None;
+    directed_steps(graph, start, edges).inspect(move |step| {
+        assert!(
+            graph.turn_allowed(previous, step.from, step.edge.id),
+            "route turn must be legal"
+        );
+        previous = Some(step.edge.id);
+    })
 }
 
 #[must_use]
@@ -93,6 +140,7 @@ pub fn route_score(metrics: &RouteMetrics, verdict: &ConstraintVerdict) -> f64 {
 pub fn rank_routes(routes: &mut [Route], constraints: &LoopConstraints) {
     for route in routes.iter_mut() {
         route.score = route.computed_score();
+        route.pareto_rank = 0;
     }
     let points = routes
         .iter()
@@ -118,7 +166,7 @@ pub fn rank_routes(routes: &mut [Route], constraints: &LoopConstraints) {
             for i in &front {
                 routes[*i].pareto_rank = rank;
             }
-            unranked.retain(|i| !front.contains(i));
+            unranked.retain(|i| routes[*i].pareto_rank == 0);
             rank += 1;
         }
     }
@@ -126,7 +174,7 @@ pub fn rank_routes(routes: &mut [Route], constraints: &LoopConstraints) {
         b.verdict.satisfied.cmp(&a.verdict.satisfied).then_with(|| {
             a.pareto_rank
                 .cmp(&b.pareto_rank)
-                .then_with(|| a.computed_score().total_cmp(&b.computed_score()))
+                .then_with(|| a.score.total_cmp(&b.score))
         })
     });
 }
@@ -268,17 +316,9 @@ impl RouteMetrics {
         let mut quality_m = 0.0;
         let mut restricted_access_m = 0.0;
         let mut repeated_edge_m = 0.0;
-        let mut previous = None;
-        for edge_id in edges {
-            assert!(
-                graph.turn_allowed(previous, at, *edge_id),
-                "route turn must be legal"
-            );
-            let edge = &graph.edges[edge_id.0];
-            let from = at;
+        for RouteStep { edge, from, to } in legal_steps(graph, start, edges) {
             let traversal = edge.traversal_from(from);
-            at = edge.traverse(from).expect("route edge must be traversable");
-            previous = Some(*edge_id);
+            at = to;
             *vertex_visits.entry(at).or_default() += 1;
             let a = &edge.attr;
             m.distance_m += a.length_m;
@@ -315,7 +355,7 @@ impl RouteMetrics {
             }
             *m.access_m.entry(a.access).or_default() += a.length_m;
             *m.terrain_m.entry(a.terrain).or_default() += a.length_m;
-            let n = seen.entry(*edge_id).or_default();
+            let n = seen.entry(edge.id).or_default();
             if *n > 0 {
                 repeated_edge_m += a.length_m;
             }

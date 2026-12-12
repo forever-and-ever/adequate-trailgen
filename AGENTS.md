@@ -1,6 +1,7 @@
 adequate_trailgen: Trailgen, native workbench for finding, drawing, inspecting, keeping long-day hiking routes
 
 ## gate
+- `scripts/check`: non-writing source gate, including docs; `scripts/check deep`: canonicalize first; focused: `cargo test --locked -p trailgen-gui --lib`
 - Feature done only after `scripts/install-local.sh` installs release build and PATH-resolved `trailgen` is verified; install failure blocks release
 
 ## invariants

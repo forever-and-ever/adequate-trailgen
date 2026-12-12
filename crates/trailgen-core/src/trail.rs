@@ -284,12 +284,17 @@ impl Trail {
                 spans.append(&mut reverse);
             }
             RouteShape::Loop => {
+                let [first, .., last] = anchors else {
+                    return Err(TrailgenError::InvalidData(
+                        "a loop needs at least two bound supports".to_owned(),
+                    ));
+                };
                 let forbidden_edges = spans.iter().map(|span| span.edge).collect::<BTreeSet<_>>();
                 let forbidden_vertices = walked_span_vertices(graph, &spans);
                 let return_path = forge
                     .route(
-                        anchors.last().expect("validated anchors").projection,
-                        anchors[0].projection,
+                        last.projection,
+                        first.projection,
                         previous,
                         PathVeto {
                             edges: Some(&forbidden_edges),
@@ -301,8 +306,8 @@ impl Trail {
                     // closed walk when the network topology compels a retrace.
                     .or_else(|| {
                         forge.route(
-                            anchors.last().expect("validated anchors").projection,
-                            anchors[0].projection,
+                            last.projection,
+                            first.projection,
                             previous,
                             PathVeto::default(),
                         )

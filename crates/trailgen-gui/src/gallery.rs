@@ -257,10 +257,7 @@ fn simplify_miniature(points: &[Pos2]) -> Vec<Pos2> {
     keep[points.len() - 1] = true;
     let mut frontier = vec![(0, points.len() - 1)];
     while let Some((start, end)) = frontier.pop() {
-        if end <= start + 1 {
-            continue;
-        }
-        let (slot, error) = (start + 1..end)
+        let Some((slot, error)) = (start + 1..end)
             .map(|slot| {
                 (
                     slot,
@@ -268,7 +265,9 @@ fn simplify_miniature(points: &[Pos2]) -> Vec<Pos2> {
                 )
             })
             .max_by(|left, right| left.1.total_cmp(&right.1))
-            .expect("a nontrivial interval has an interior point");
+        else {
+            continue;
+        };
         if error > MINIATURE_ERROR_POINTS {
             keep[slot] = true;
             frontier.extend([(start, slot), (slot, end)]);

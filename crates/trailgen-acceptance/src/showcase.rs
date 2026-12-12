@@ -4,7 +4,6 @@
 //! never a verdict.
 
 use std::{
-    fmt::Write as _,
     fs::{self, File, TryLockError},
     path::{Path, PathBuf},
     time::Duration,
@@ -141,13 +140,7 @@ fn recipe_digest() -> String {
         "trailgen-specimen/{SPECIMEN_FORMAT}\n{PROJECT_NAME}\n{AREA:?}\n{UI_FINGERPRINT}\n{PROJECT_FORMATS:?}\n{GRAPH_FORMAT}\n{}\n",
         env!("CARGO_PKG_VERSION")
     );
-    Sha256::digest(recipe)
-        .iter()
-        .take(8)
-        .fold(String::with_capacity(16), |mut digest, byte| {
-            write!(digest, "{byte:02x}").expect("writing to a String cannot fail");
-            digest
-        })
+    trailgen_data::hex_digest(&Sha256::digest(recipe)[..8])
 }
 
 /// Perform the showcase against a private copy of the sealed specimen and

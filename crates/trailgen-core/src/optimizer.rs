@@ -727,11 +727,7 @@ impl RouteSolver for ExactLoopSolver {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct SupportWalk {
-    at: VertexId,
-    previous: Option<EdgeId>,
-}
+type SupportWalk = Arrival<EdgeId>;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SupportFrontier {
@@ -913,7 +909,7 @@ fn support_loop_portfolio_obeying(
     let designs = support_designs(graph, &radial, &landmarks, constraints, params);
     let limit = designs.len().min(params.max_frontier);
     let mut meter = SearchMeter::new(monitor, limit);
-    let mut workspace = ArcWorkspace::new(skeleton.arcs.len());
+    let mut workspace = Skyline::<ArcId>::new(skeleton.arcs.len());
     let mut banned = vec![false; graph.vertices.len()];
     let mut barred = vec![false; skeleton.arcs.len()];
     let mut routes = Vec::new();
@@ -1233,6 +1229,10 @@ fn routing_incidence(scope: SearchScope<'_>, law: RoutingLaw) -> Vec<Vec<EdgeId>
     incidence
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "routing_incidence inserts an edge at its own two endpoints"
+)]
 fn preserved_vertices(graph: &WalkGraph, incidence: &[Vec<EdgeId>], start: VertexId) -> Vec<bool> {
     let mut barred_turn = vec![false; graph.vertices.len()];
     for ban in &graph.turn_bans {
@@ -1266,6 +1266,10 @@ fn preserved_vertices(graph: &WalkGraph, incidence: &[Vec<EdgeId>], start: Verte
     preserved
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "incidence admits only edges with a routing cost; only two-way degree-two vertices are elided"
+)]
 fn skeleton_arcs(
     graph: &WalkGraph,
     incidence: &[Vec<EdgeId>],
@@ -1430,7 +1434,7 @@ impl SupportForge<'_, '_, '_> {
         &mut self,
         compulsory: &[ArcId],
         supports: &[VertexId],
-        workspace: &mut ArcWorkspace,
+        workspace: &mut Skyline<ArcId>,
         banned: &mut [bool],
         barred: &mut [bool],
     ) -> Option<Vec<EdgeId>> {
@@ -1528,6 +1532,10 @@ impl SupportForge<'_, '_, '_> {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "the skeleton search reconstructed these arcs from legal directed arrivals"
+)]
 fn ban_internal_vertices(
     skeleton: &RoutingSkeleton<'_>,
     mut at: VertexId,
@@ -1562,7 +1570,7 @@ struct MeasuredPath {
 
 fn shortest_path_avoiding(
     hunt: AvoidanceHunt<'_>,
-    workspace: &mut ArcWorkspace,
+    workspace: &mut Skyline<ArcId>,
 ) -> Option<MeasuredPath> {
     if hunt.max_distance_m < 0.0 {
         return None;
@@ -1576,21 +1584,20 @@ fn shortest_path_avoiding(
         return None;
     }
     workspace.begin();
-    let origin = ArcWalk {
+    let origin = Arrival {
         at: hunt.from,
         previous: hunt.previous,
     };
     let origin_label = workspace.admit(
         arc_slot(skeleton, origin),
-        ArcLabel {
+        Label {
             routing_cost_m: 0.0,
             distance_m: 0.0,
             predecessor: None,
-            arc: None,
             live: true,
         },
     )?;
-    workspace.heap.push(ArcFrontier {
+    workspace.heap.push(Frontier {
         rank_m: origin_bound_m,
         routing_cost_m: 0.0,
         distance_m: 0.0,
@@ -1608,8 +1615,8 @@ fn shortest_path_avoiding(
         }
         expanded += 1;
         if frontier.walk.at == hunt.target {
-            let arcs = recover_arc_path(&workspace.labels, frontier.label);
-            return arc_simple(&arcs).then_some(MeasuredPath {
+            let arcs = workspace.path(frontier.label);
+            return edge_simple(&arcs).then_some(MeasuredPath {
                 arcs,
                 distance_m: frontier.distance_m,
             });
@@ -1634,23 +1641,22 @@ fn shortest_path_avoiding(
                 continue;
             }
             let routing_cost_m = frontier.routing_cost_m + arc.routing_cost_m;
-            let walk = ArcWalk {
+            let walk = Arrival {
                 at,
                 previous: Some(*arc_id),
             };
             let Some(label) = workspace.admit(
                 arc_slot(skeleton, walk),
-                ArcLabel {
+                Label {
                     routing_cost_m,
                     distance_m,
-                    predecessor: Some(frontier.label),
-                    arc: Some(*arc_id),
+                    predecessor: Some((frontier.label, *arc_id)),
                     live: true,
                 },
             ) else {
                 continue;
             };
-            workspace.heap.push(ArcFrontier {
+            workspace.heap.push(Frontier {
                 rank_m: routing_cost_m + remaining_bound_m,
                 routing_cost_m,
                 distance_m,
@@ -1662,43 +1668,34 @@ fn shortest_path_avoiding(
     None
 }
 
+/// Arrival over an edge of the full graph or an arc of its routing skeleton.
+/// Different incoming links can have different legal successors at one vertex.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct ArcWalk {
+struct Arrival<I> {
     at: VertexId,
-    previous: Option<ArcId>,
+    previous: Option<I>,
 }
 
-#[derive(Clone, Debug)]
-struct ArcLabel {
+#[derive(Clone, Copy, Debug)]
+struct Label<I> {
     routing_cost_m: f64,
     distance_m: f64,
-    predecessor: Option<usize>,
-    arc: Option<ArcId>,
+    predecessor: Option<(usize, I)>,
     live: bool,
 }
 
-impl ArcLabel {
-    fn dominates(&self, routing_cost_m: f64, distance_m: f64) -> bool {
-        self.live && self.routing_cost_m <= routing_cost_m && self.distance_m <= distance_m
-    }
-
-    fn is_dominated_by(&self, routing_cost_m: f64, distance_m: f64) -> bool {
-        routing_cost_m <= self.routing_cost_m && distance_m <= self.distance_m
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct ArcFrontier {
+struct Frontier<I> {
     rank_m: f64,
     routing_cost_m: f64,
     distance_m: f64,
-    walk: ArcWalk,
+    walk: Arrival<I>,
     label: usize,
 }
 
-impl Eq for ArcFrontier {}
+impl<I: Eq> Eq for Frontier<I> {}
 
-impl Ord for ArcFrontier {
+impl<I: Ord> Ord for Frontier<I> {
     fn cmp(&self, other: &Self) -> Ordering {
         other
             .rank_m
@@ -1710,23 +1707,25 @@ impl Ord for ArcFrontier {
     }
 }
 
-impl PartialOrd for ArcFrontier {
+impl<I: Ord> PartialOrd for Frontier<I> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-struct ArcWorkspace {
-    skylines: Vec<Vec<usize>>,
+/// A cheaper prefix can be too long to finish. Keep the Pareto frontier of
+/// cost and length at each arrival, recycling only the slots a hunt touched.
+struct Skyline<I> {
+    slots: Vec<Vec<usize>>,
     touched: Vec<usize>,
-    labels: Vec<ArcLabel>,
-    heap: BinaryHeap<ArcFrontier>,
+    labels: Vec<Label<I>>,
+    heap: BinaryHeap<Frontier<I>>,
 }
 
-impl ArcWorkspace {
-    fn new(arc_count: usize) -> Self {
+impl<I: Copy + Ord> Skyline<I> {
+    fn new(links: usize) -> Self {
         Self {
-            skylines: vec![Vec::new(); closure_slot_count(arc_count)],
+            slots: vec![Vec::new(); arrival_slots(links)],
             touched: Vec::new(),
             labels: Vec::new(),
             heap: BinaryHeap::new(),
@@ -1735,39 +1734,62 @@ impl ArcWorkspace {
 
     fn begin(&mut self) {
         for slot in self.touched.drain(..) {
-            self.skylines[slot].clear();
+            self.slots[slot].clear();
         }
         self.labels.clear();
         self.heap.clear();
     }
 
-    fn admit(&mut self, slot: usize, label: ArcLabel) -> Option<usize> {
-        let peers = &mut self.skylines[slot];
-        let pristine = peers.is_empty();
-        if peers
-            .iter()
-            .any(|id| self.labels[*id].dominates(label.routing_cost_m, label.distance_m))
-        {
-            return None;
-        }
-        for id in peers.iter().copied() {
-            let incumbent = &mut self.labels[id];
-            if incumbent.is_dominated_by(label.routing_cost_m, label.distance_m) {
-                incumbent.live = false;
+    fn admit(&mut self, slot: usize, label: Label<I>) -> Option<usize> {
+        let peers = &mut self.slots[slot];
+        if peers.is_empty() {
+            self.touched.push(slot);
+        } else {
+            if peers.iter().any(|id| {
+                let peer = &self.labels[*id];
+                peer.routing_cost_m <= label.routing_cost_m && peer.distance_m <= label.distance_m
+            }) {
+                return None;
             }
+            peers.retain(|id| {
+                let peer = &mut self.labels[*id];
+                if label.routing_cost_m <= peer.routing_cost_m
+                    && label.distance_m <= peer.distance_m
+                {
+                    peer.live = false;
+                }
+                peer.live
+            });
         }
-        peers.retain(|id| self.labels[*id].live);
         let id = self.labels.len();
         self.labels.push(label);
-        if pristine {
-            self.touched.push(slot);
-        }
         peers.push(id);
         Some(id)
     }
+
+    fn path(&self, mut label: usize) -> Vec<I> {
+        let mut path = Vec::new();
+        while let Some((prior, link)) = self.labels[label].predecessor {
+            path.push(link);
+            label = prior;
+        }
+        path.reverse();
+        path
+    }
 }
 
-fn arc_slot(skeleton: &RoutingSkeleton<'_>, walk: ArcWalk) -> usize {
+// Two directions per allocated link, plus the origin. Even one field of an
+// edge or arc occupies more than two bytes, so its backing Vec bounds this sum.
+const fn arrival_slots(links: usize) -> usize {
+    2 * links + 1
+}
+
+fn edge_simple<I: Ord>(path: &[I]) -> bool {
+    let mut seen = BTreeSet::new();
+    path.iter().all(|link| seen.insert(link))
+}
+
+fn arc_slot(skeleton: &RoutingSkeleton<'_>, walk: Arrival<ArcId>) -> usize {
     let Some(arc_id) = walk.previous else {
         return skeleton.arcs.len() * 2;
     };
@@ -1779,25 +1801,6 @@ fn arc_slot(skeleton: &RoutingSkeleton<'_>, walk: ArcWalk) -> usize {
             debug_assert_eq!(walk.at, arc.b);
             1
         }
-}
-
-fn recover_arc_path(labels: &[ArcLabel], mut label: usize) -> Vec<ArcId> {
-    let mut arcs = Vec::new();
-    while let Some(predecessor) = labels[label].predecessor {
-        arcs.push(
-            labels[label]
-                .arc
-                .expect("a non-origin arc label records its arc"),
-        );
-        label = predecessor;
-    }
-    arcs.reverse();
-    arcs
-}
-
-fn arc_simple(arcs: &[ArcId]) -> bool {
-    let mut seen = BTreeSet::new();
-    arcs.iter().all(|arc| seen.insert(*arc))
 }
 
 fn support_path(
@@ -1856,6 +1859,7 @@ fn finish_routes(
     }
     let mut seen = BTreeSet::new();
     routes.retain(|route| seen.insert(route_signature(route)));
+    drop(seen);
     rank_routes(&mut routes, constraints);
     if monitor.cancelled() {
         return Vec::new();
@@ -1893,65 +1897,96 @@ fn diverse_portfolio(
         .iter()
         .position(|route| !route.verdict.satisfied)
         .unwrap_or(routes.len());
-    let mut misses = routes;
-    let near = misses.split_off(tier);
+    let mut near = routes;
+    let misses = near.split_off(tier);
     let mut chosen = Vec::with_capacity(limit);
-    admit_diverse_tier(misses, graph, limit, &mut chosen, monitor);
-    admit_diverse_tier(near, graph, limit, &mut chosen, monitor);
+    for routes in [near, misses] {
+        if chosen.len() >= limit || monitor.cancelled() {
+            break;
+        }
+        admit_diverse_tier(routes, graph, limit, &mut chosen, monitor);
+    }
     chosen
+        .into_iter()
+        .map(|candidate| candidate.route)
+        .collect()
+}
+
+/// A diversity pass compares the same route against several incumbents at
+/// up to four exclusion radii. Count its edges only on first comparison.
+struct Candidate {
+    route: Route,
+    counts: std::cell::OnceCell<Vec<(EdgeId, usize)>>,
+}
+
+impl Candidate {
+    fn counts(&self) -> &[(EdgeId, usize)] {
+        self.counts.get_or_init(|| edge_counts(&self.route))
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::suboptimal_flops,
+        reason = "hop-bounded counts fit exactly; keep product rounding separate for the diversity cutoffs"
+    )]
+    fn distance(&self, graph: &WalkGraph, other: &Self) -> f64 {
+        let mut right = other.counts().iter().peekable();
+        let mut shared_m = 0.0;
+        for &(edge, count) in self.counts() {
+            while right.next_if(|(id, _)| *id < edge).is_some() {}
+            if let Some(&(_, matched)) = right.next_if(|(id, _)| *id == edge) {
+                shared_m += graph.edges[edge.0].attr.length_m * count.min(matched) as f64;
+            }
+        }
+        let basis_m = self
+            .route
+            .metrics
+            .distance_m
+            .min(other.route.metrics.distance_m)
+            .max(1.0);
+        1.0 - shared_m / basis_m
+    }
 }
 
 fn admit_diverse_tier(
     routes: Vec<Route>,
     graph: &WalkGraph,
     limit: usize,
-    chosen: &mut Vec<Route>,
+    chosen: &mut Vec<Candidate>,
     monitor: &dyn SearchMonitor,
 ) {
-    let mut pool = routes.into_iter().map(Some).collect::<Vec<_>>();
-    for exclusion_radius in [0.35, 0.20, 0.08, 0.0] {
-        for candidate in &mut pool {
+    let mut pool = routes
+        .into_iter()
+        .map(|route| {
+            Some(Candidate {
+                route,
+                counts: std::cell::OnceCell::new(),
+            })
+        })
+        .collect::<Vec<_>>();
+    for radius in [0.35, 0.20, 0.08, 0.0] {
+        for slot in &mut pool {
             if chosen.len() >= limit || monitor.cancelled() {
-                break;
+                return;
             }
-            let admit = candidate.as_ref().is_some_and(|route| {
+            if let Some(candidate) = slot.take_if(|c| {
                 chosen
                     .iter()
-                    .all(|known| route_distance_between(graph, route, known) >= exclusion_radius)
-            });
-            if admit {
-                chosen.push(candidate.take().expect("admitted route exists"));
+                    .all(|known| c.distance(graph, known) >= radius)
+            }) {
+                chosen.push(candidate);
             }
         }
     }
 }
 
-fn route_distance_between(graph: &WalkGraph, left: &Route, right: &Route) -> f64 {
-    let counts = |route: &Route| {
-        let mut counts = BTreeMap::<EdgeId, u32>::new();
-        for edge in &route.edges {
-            let count = counts.entry(*edge).or_default();
-            *count = count
-                .checked_add(1)
-                .expect("a route has fewer than 2³² legs");
-        }
-        counts
-    };
-    let left_counts = counts(left);
-    let right_counts = counts(right);
-    let shared_m = left_counts
-        .iter()
-        .map(|(edge, count)| {
-            graph.edges[edge.0].attr.length_m
-                * f64::from(*count.min(right_counts.get(edge).unwrap_or(&0)))
-        })
-        .sum::<f64>();
-    let basis_m = left
-        .metrics
-        .distance_m
-        .min(right.metrics.distance_m)
-        .max(1.0);
-    1.0 - shared_m / basis_m
+fn edge_counts(route: &Route) -> Vec<(EdgeId, usize)> {
+    let mut edges = route.edges.clone();
+    edges.sort_unstable();
+    edges
+        .chunk_by(PartialEq::eq)
+        .map(|run| (run[0], run.len()))
+        .collect()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -1961,13 +1996,9 @@ struct RouteSignature {
 }
 
 fn route_signature(route: &Route) -> RouteSignature {
-    let mut edge_counts = BTreeMap::<EdgeId, usize>::new();
-    for edge in &route.edges {
-        *edge_counts.entry(*edge).or_default() += 1;
-    }
     RouteSignature {
         shape: route.metrics.shape,
-        edge_counts: edge_counts.into_iter().collect(),
+        edge_counts: edge_counts(route),
     }
 }
 
@@ -1999,9 +2030,16 @@ struct LoopCloser<'graph, 'monitor> {
     law: RoutingLaw,
     monitor: &'monitor dyn SearchMonitor,
     allowed: Option<&'graph [bool]>,
-    active: bool,
-    workspace: ClosureWorkspace,
-    oracle: Option<ClosureOracle>,
+    search: ClosureSearch,
+}
+
+enum ClosureSearch {
+    Disabled,
+    Shortest {
+        oracle: ClosureOracle,
+        workspace: Skyline<EdgeId>,
+    },
+    Enumerate,
 }
 
 impl<'graph, 'monitor> LoopCloser<'graph, 'monitor> {
@@ -2012,17 +2050,21 @@ impl<'graph, 'monitor> LoopCloser<'graph, 'monitor> {
         constraints: &LoopConstraints,
         monitor: &'monitor dyn SearchMonitor,
     ) -> Option<Self> {
-        let active = closes_allowed(constraints);
-        let oracle = if active && params.closure_paths <= 1 {
-            Some(ClosureOracle::forge(
-                scope.graph,
-                target,
-                scope.allowed,
-                params.routing,
-                monitor,
-            )?)
+        let search = if !closes_allowed(constraints) {
+            ClosureSearch::Disabled
+        } else if params.closure_paths <= 1 {
+            ClosureSearch::Shortest {
+                oracle: ClosureOracle::forge(
+                    scope.graph,
+                    target,
+                    scope.allowed,
+                    params.routing,
+                    monitor,
+                )?,
+                workspace: Skyline::new(scope.graph.edges.len()),
+            }
         } else {
-            None
+            ClosureSearch::Enumerate
         };
         Some(Self {
             graph: scope.graph,
@@ -2031,14 +2073,12 @@ impl<'graph, 'monitor> LoopCloser<'graph, 'monitor> {
             law: params.routing,
             monitor,
             allowed: scope.allowed,
-            active,
-            workspace: ClosureWorkspace::new(scope.graph.edges.len()),
-            oracle,
+            search,
         })
     }
 
     fn strike(&mut self, state: &State, constraints: &LoopConstraints, routes: &mut Vec<Route>) {
-        if !self.active || state.at == self.target || state.edges.is_empty() {
+        if state.at == self.target || state.edges.is_empty() {
             return;
         }
         let max_distance_m = constraints.max_distance_m.mul_add(1.35, -state.distance_m);
@@ -2054,37 +2094,33 @@ impl<'graph, 'monitor> LoopCloser<'graph, 'monitor> {
             monitor: self.monitor,
             allowed: self.allowed,
         };
-        for return_edges in shortest_return_paths(hunt, &mut self.workspace, self.oracle.as_ref()) {
+        if hunt.max_distance_m < 0.0 {
+            return;
+        }
+        let mut append = |return_edges: Vec<EdgeId>| {
             let mut edges = state.edges.clone();
             edges.extend(return_edges);
             push_allowed_route(routes, self.graph, self.target, edges, constraints);
+        };
+        match &mut self.search {
+            ClosureSearch::Disabled => {}
+            ClosureSearch::Shortest { oracle, workspace } => {
+                if let Some(path) = shortest_return_path(hunt, workspace, oracle) {
+                    append(path);
+                }
+            }
+            ClosureSearch::Enumerate => {
+                for path in enumerate_return_paths(hunt) {
+                    append(path);
+                }
+            }
         }
     }
 }
 
-fn shortest_return_paths(
-    hunt: ReturnHunt<'_>,
-    workspace: &mut ClosureWorkspace,
-    oracle: Option<&ClosureOracle>,
-) -> Vec<Vec<EdgeId>> {
-    if hunt.max_distance_m < 0.0 {
-        return Vec::new();
-    }
-    if hunt.keep <= 1 {
-        return shortest_return_path(
-            hunt,
-            workspace,
-            oracle.expect("single-path closure search has an oracle"),
-        )
-        .into_iter()
-        .collect();
-    }
-    enumerate_return_paths(hunt)
-}
-
 fn shortest_return_path(
     hunt: ReturnHunt<'_>,
-    workspace: &mut ClosureWorkspace,
+    workspace: &mut Skyline<EdgeId>,
     oracle: &ClosureOracle,
 ) -> Option<Vec<EdgeId>> {
     // A* ranks by the shared reverse potential, while each turn-state keeps
@@ -2095,23 +2131,20 @@ fn shortest_return_path(
         at: hunt.from,
         previous: hunt.previous,
     };
-    let origin_label = workspace
-        .admit(
-            closure_slot(hunt.graph, origin),
-            ClosureLabel {
-                routing_cost_m: 0.0,
-                distance_m: 0.0,
-                predecessor: None,
-                edge: None,
-                live: true,
-            },
-        )
-        .expect("an empty closure skyline admits its origin");
+    let origin_label = workspace.admit(
+        closure_slot(hunt.graph, origin),
+        Label {
+            routing_cost_m: 0.0,
+            distance_m: 0.0,
+            predecessor: None,
+            live: true,
+        },
+    )?;
     let rank_m = oracle.cost(hunt.graph, origin);
     if !rank_m.is_finite() {
         return None;
     }
-    workspace.heap.push(ClosureFrontier {
+    workspace.heap.push(Frontier {
         rank_m,
         routing_cost_m: 0.0,
         distance_m: 0.0,
@@ -2133,7 +2166,7 @@ fn shortest_return_path(
         }
         expanded += 1;
         if frontier.walk.at == hunt.target && frontier.label != origin_label {
-            let path = recover_closure_path(&workspace.labels, frontier.label);
+            let path = workspace.path(frontier.label);
             if edge_simple(&path) {
                 return Some(path);
             }
@@ -2171,17 +2204,16 @@ fn shortest_return_path(
             }
             let Some(label) = workspace.admit(
                 closure_slot(hunt.graph, walk),
-                ClosureLabel {
+                Label {
                     routing_cost_m,
                     distance_m,
-                    predecessor: Some(frontier.label),
-                    edge: Some(*edge_id),
+                    predecessor: Some((frontier.label, *edge_id)),
                     live: true,
                 },
             ) else {
                 continue;
             };
-            workspace.heap.push(ClosureFrontier {
+            workspace.heap.push(Frontier {
                 rank_m: routing_cost_m + remaining_cost_m,
                 routing_cost_m,
                 distance_m,
@@ -2297,7 +2329,7 @@ fn branch_score(
 
 fn seeded_unit(seed: u64, depth: usize, at: VertexId, edge_id: EdgeId) -> f64 {
     let hash = splitmix64(seed ^ ((depth as u64) << 48) ^ ((at.0 as u64) << 24) ^ edge_id.0 as u64);
-    let bits = u32::try_from(hash >> 32).expect("shifted splitmix output fits in u32");
+    let bits = (hash >> 32) as u32;
     f64::from(bits) * (1.0 / f64::from(u32::MAX))
 }
 
@@ -2308,76 +2340,6 @@ const fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct ClosureLabel {
-    routing_cost_m: f64,
-    distance_m: f64,
-    predecessor: Option<usize>,
-    edge: Option<EdgeId>,
-    live: bool,
-}
-
-impl ClosureLabel {
-    fn dominates(&self, routing_cost_m: f64, distance_m: f64) -> bool {
-        self.live && self.routing_cost_m <= routing_cost_m && self.distance_m <= distance_m
-    }
-
-    fn is_dominated_by(&self, routing_cost_m: f64, distance_m: f64) -> bool {
-        routing_cost_m <= self.routing_cost_m && distance_m <= self.distance_m
-    }
-}
-
-struct ClosureWorkspace {
-    skylines: Vec<Vec<usize>>,
-    touched: Vec<usize>,
-    labels: Vec<ClosureLabel>,
-    heap: BinaryHeap<ClosureFrontier>,
-}
-
-impl ClosureWorkspace {
-    fn new(edge_count: usize) -> Self {
-        Self {
-            skylines: vec![Vec::new(); closure_slot_count(edge_count)],
-            touched: Vec::new(),
-            labels: Vec::new(),
-            heap: BinaryHeap::new(),
-        }
-    }
-
-    fn begin(&mut self) {
-        for slot in self.touched.drain(..) {
-            self.skylines[slot].clear();
-        }
-        self.labels.clear();
-        self.heap.clear();
-    }
-
-    fn admit(&mut self, slot: usize, label: ClosureLabel) -> Option<usize> {
-        let peers = &mut self.skylines[slot];
-        let pristine = peers.is_empty();
-        if peers
-            .iter()
-            .any(|id| self.labels[*id].dominates(label.routing_cost_m, label.distance_m))
-        {
-            return None;
-        }
-        for id in peers.iter().copied() {
-            let incumbent = &mut self.labels[id];
-            if incumbent.is_dominated_by(label.routing_cost_m, label.distance_m) {
-                incumbent.live = false;
-            }
-        }
-        peers.retain(|id| self.labels[*id].live);
-        let id = self.labels.len();
-        self.labels.push(label);
-        if pristine {
-            self.touched.push(slot);
-        }
-        peers.push(id);
-        Some(id)
-    }
-}
-
 /// Exact shortest-cost potentials on the directed turn-state graph. Per-path
 /// outbound-edge bans are deliberately relaxed, so these shared values remain
 /// admissible for every closure attempted by one loop search.
@@ -2386,6 +2348,10 @@ struct ClosureOracle {
 }
 
 impl ClosureOracle {
+    #[expect(
+        clippy::expect_used,
+        reason = "the reverse frontier is seeded and extended exclusively from costed incoming edges"
+    )]
     fn forge(
         graph: &WalkGraph,
         target: VertexId,
@@ -2393,7 +2359,7 @@ impl ClosureOracle {
         law: RoutingLaw,
         monitor: &dyn SearchMonitor,
     ) -> Option<Self> {
-        let mut cost_m = vec![f64::INFINITY; closure_slot_count(graph.edges.len())];
+        let mut cost_m = vec![f64::INFINITY; arrival_slots(graph.edges.len())];
         let mut heap = BinaryHeap::new();
         let mut incoming = vec![Vec::new(); graph.vertices.len()];
         for edge in &graph.edges {
@@ -2481,62 +2447,6 @@ fn closure_slot(graph: &WalkGraph, walk: SupportWalk) -> usize {
             debug_assert_eq!(walk.at, edge.b);
             1
         }
-}
-
-fn closure_slot_count(edge_count: usize) -> usize {
-    edge_count
-        .checked_mul(2)
-        .and_then(|slots| slots.checked_add(1))
-        .expect("a trail graph has fewer than usize::MAX / 2 edges")
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ClosureFrontier {
-    rank_m: f64,
-    routing_cost_m: f64,
-    distance_m: f64,
-    walk: SupportWalk,
-    label: usize,
-}
-
-impl Eq for ClosureFrontier {}
-
-impl Ord for ClosureFrontier {
-    fn cmp(&self, rhs: &Self) -> Ordering {
-        rhs.rank_m
-            .total_cmp(&self.rank_m)
-            .then_with(|| rhs.routing_cost_m.total_cmp(&self.routing_cost_m))
-            .then_with(|| rhs.distance_m.total_cmp(&self.distance_m))
-            .then_with(|| rhs.walk.cmp(&self.walk))
-            .then_with(|| rhs.label.cmp(&self.label))
-    }
-}
-
-impl PartialOrd for ClosureFrontier {
-    fn partial_cmp(&self, rhs: &Self) -> Option<Ordering> {
-        Some(self.cmp(rhs))
-    }
-}
-
-fn recover_closure_path(labels: &[ClosureLabel], mut label: usize) -> Vec<EdgeId> {
-    let mut path = Vec::new();
-    loop {
-        let current = &labels[label];
-        let Some(edge) = current.edge else {
-            break;
-        };
-        path.push(edge);
-        label = current
-            .predecessor
-            .expect("every closure edge has a predecessor");
-    }
-    path.reverse();
-    path
-}
-
-fn edge_simple(path: &[EdgeId]) -> bool {
-    let mut seen = BTreeSet::new();
-    path.iter().all(|edge| seen.insert(*edge))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2785,8 +2695,8 @@ mod tests {
         let law = RoutingLaw { road_aversion: 2.0 };
         let oracle =
             ClosureOracle::forge(&graph, target, None, law, &()).expect("forge closure oracle");
-        let mut workspace = ClosureWorkspace::new(graph.edges.len());
-        let paths = shortest_return_paths(
+        let mut workspace = Skyline::<EdgeId>::new(graph.edges.len());
+        let path = shortest_return_path(
             ReturnHunt {
                 graph: &graph,
                 from,
@@ -2800,15 +2710,13 @@ mod tests {
                 allowed: None,
             },
             &mut workspace,
-            Some(&oracle),
-        );
-
-        assert_eq!(paths.len(), 1);
-        let path = &paths[0];
-        assert_eq!(graph.walk_edges(from, path), Some(target));
-        assert!(edge_simple(path));
+            &oracle,
+        )
+        .expect("lawful closure within the remaining budget");
+        assert_eq!(graph.walk_edges(from, &path), Some(target));
+        assert!(edge_simple(&path));
         assert!(path.contains(&road));
-        assert!(route_distance(&graph, path) <= 1_000.0);
+        assert!(route_distance(&graph, &path) <= 1_000.0);
     }
 
     #[test]

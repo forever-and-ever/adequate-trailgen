@@ -5,9 +5,7 @@ use eternalist_apps::ProductIdentity;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
-    env,
-    fmt::Write as _,
-    fs, io,
+    env, fs, io,
     path::{Path, PathBuf},
 };
 
@@ -112,10 +110,7 @@ impl ApplicationPaths {
     pub fn session_state_path(&self, root: &Path) -> PathBuf {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
         let digest = Sha256::digest(root.to_string_lossy().as_bytes());
-        let mut name = String::with_capacity(29);
-        for byte in &digest[..12] {
-            let _hex = write!(name, "{byte:02x}");
-        }
+        let mut name = trailgen_data::hex_digest(&digest[..12]);
         name.push_str(".toml");
         let path = self.state.join(PROJECT_STATES).join(name);
         self.migrate_legacy_session_state(&root, &path);

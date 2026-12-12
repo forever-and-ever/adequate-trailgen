@@ -10,7 +10,7 @@ use egui::{Color32, Painter};
 use eternalist_apps::egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
 use eternalist_cartography::{Frame, PROJECTION_WGSL, TileKey, join_normal};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     ops::Range,
     sync::{
         Arc,
@@ -40,7 +40,7 @@ const PEDESTRIAN_DIAGNOSTIC_PATTERN_ONSET_ZOOM: f32 = 18.35;
 const SELECTED_MITER_LIMIT: f32 = std::f32::consts::SQRT_2;
 const ROUND_CAP_STEPS: usize = 8;
 const DETAIL_HYSTERESIS_ZOOM: f64 = 0.08;
-const DETAIL_TRANSITION: std::time::Duration = std::time::Duration::from_millis(160);
+const DETAIL_TRANSITION: Duration = Duration::from_millis(160);
 const _: () = assert!(TUBE_ONSET_ZOOM >= FIRST_BAND as f32);
 const _: () = assert!(TUBE_ONSET_ZOOM < CORE_ONSET_ZOOM);
 const _: () = assert!(CORE_ONSET_ZOOM < PATTERN_ONSET_ZOOM);
@@ -104,11 +104,24 @@ impl TrailDialect {
     }
 }
 
-#[derive(Clone)]
 struct Visibility {
     band: DetailBand,
-    keys: Vec<TileKey>,
+    window: TileWindow,
     tiles: Arc<[Arc<TrailTile>]>,
+}
+
+impl Visibility {
+    fn gather(
+        band: DetailBand,
+        window: TileWindow,
+        tiles: &HashMap<TileKey, Arc<TrailTile>>,
+    ) -> Self {
+        Self {
+            band,
+            window,
+            tiles: window.visible(tiles),
+        }
+    }
 }
 
 struct DetailTransition {
@@ -176,9 +189,10 @@ impl TrailField {
 
     fn forge_as(edges: &[WorldEdge], dialect: TrailDialect) -> Self {
         let begun = Instant::now();
-        let (law_ids, laws) = cadence_laws(edges);
+        let mut laws = vec![CadenceDatum::Solid];
         let mut tiles = HashMap::<TileKey, Vec<TrailMeshBuilder>>::new();
-        for (edge_id, edge) in edges.iter().enumerate() {
+        for edge in edges {
+            let law_id = cadence_law(&mut laws, edge);
             let samples = samples(edge);
             for band in 0..BAND_COUNT {
                 let band = DetailBand::from_index(band);
@@ -193,7 +207,7 @@ impl TrailField {
                         &fragment.points,
                         fragment.key,
                         edge,
-                        law_ids[edge_id],
+                        law_id,
                         dialect.salience,
                         dialect.salience == TrailSalience::Selected,
                     );
@@ -264,37 +278,21 @@ impl TrailField {
         ) else {
             return;
         };
-        let keys = visible_keys(frame, &self.tiles, band.spatial_zoom());
-        let changed = self
+        let now = Instant::now();
+        let window = TileWindow::cover(frame.world_bounds(), band.spatial_zoom());
+        if let Some(prior) = self
             .visibility
-            .as_ref()
-            .is_none_or(|visibility| visibility.band != band || visibility.keys != keys);
-        if changed {
-            let tiles = keys
-                .iter()
-                .filter_map(|key| self.tiles.get(key).cloned())
-                .collect::<Arc<[_]>>();
-            let next = Visibility { band, keys, tiles };
-            if self
-                .visibility
-                .as_ref()
-                .is_some_and(|visibility| visibility.band != band)
-            {
-                self.transition = self.visibility.take().map(|prior| DetailTransition {
-                    prior,
-                    begun: Instant::now(),
-                });
-            }
-            self.visibility = Some(next);
+            .take_if(|prior| prior.band != band || prior.window != window)
+            && prior.band != band
+        {
+            self.transition = Some(DetailTransition { prior, begun: now });
         }
         let visibility = self
             .visibility
-            .as_ref()
-            .expect("trail visibility was just established");
+            .get_or_insert_with(|| Visibility::gather(band, window, &self.tiles));
         if visibility.tiles.is_empty() {
             return;
         }
-        let tiles = Arc::clone(&visibility.tiles);
         let cadence = WorldLevel::resolve(
             self.cadence,
             frame.camera.zoom.get(),
@@ -302,41 +300,33 @@ impl TrailField {
         );
         self.cadence = Some(cadence);
         let world_points = frame.world_points() as f32;
-        let now = Instant::now();
-        let transition = self.transition.as_ref().map(|transition| {
-            let elapsed = now.saturating_duration_since(transition.begun);
-            (
-                transition.prior.clone(),
-                smooth_transition(elapsed.as_secs_f32() / DETAIL_TRANSITION.as_secs_f32()),
-            )
-        });
-        if transition
-            .as_ref()
-            .is_some_and(|(_, maturity)| *maturity >= 1.0)
-        {
-            self.transition = None;
-        }
-        let comparison = hue.is_some();
         let mut layers = Vec::with_capacity(2);
-        if !comparison
-            && let Some((prior, maturity)) = &transition
-            && *maturity < 1.0
-        {
-            layers.push(TrailLayer {
-                band: prior.band,
-                tiles: Arc::clone(&prior.tiles),
-                opacity: (1.0 - *maturity) * opacity,
-            });
-            painter.ctx().request_repaint();
+        let mut current_opacity = if hue.is_some() { 1.0 } else { opacity };
+        if let Some(transition) = &mut self.transition {
+            let elapsed = now.saturating_duration_since(transition.begun);
+            if hue.is_some() || elapsed >= DETAIL_TRANSITION {
+                self.transition = None;
+            } else {
+                let prior = &mut transition.prior;
+                let window = TileWindow::cover(frame.world_bounds(), prior.band.spatial_zoom());
+                if prior.window != window {
+                    *prior = Visibility::gather(prior.band, window, &self.tiles);
+                }
+                let maturity =
+                    smooth_transition(elapsed.as_secs_f32() / DETAIL_TRANSITION.as_secs_f32());
+                layers.push(TrailLayer {
+                    band: prior.band,
+                    tiles: Arc::clone(&prior.tiles),
+                    opacity: (1.0 - maturity) * opacity,
+                });
+                current_opacity = maturity * opacity;
+                painter.ctx().request_repaint();
+            }
         }
         layers.push(TrailLayer {
             band,
-            tiles,
-            opacity: if comparison {
-                1.0
-            } else {
-                transition.map_or(opacity, |(_, maturity)| maturity.min(1.0) * opacity)
-            },
+            tiles: Arc::clone(&visibility.tiles),
+            opacity: current_opacity,
         });
         painter.add(eternalist_apps::egui_wgpu::Callback::new_paint_callback(
             frame.rect,
@@ -577,6 +567,13 @@ struct TrailMeshBuilder {
 }
 
 impl TrailMeshBuilder {
+    #[expect(
+        clippy::expect_used,
+        reason = "a mesh outside the GPU's 32-bit index space must never wrap onto another ribbon"
+    )]
+    fn vertex_count(&self) -> u32 {
+        u32::try_from(self.vertices.len()).expect("trail tile exceeds GPU vertex range")
+    }
     fn push(
         &mut self,
         samples: &[Sample],
@@ -613,7 +610,11 @@ impl TrailMeshBuilder {
                 | flag_if(STEPPED_FLAG, edge.stepped)
                 | context_class_code(edge.class),
         };
-        let base = u32::try_from(self.vertices.len()).expect("trail tile vertex count fits u32");
+        let base = self.vertex_count();
+        let negative_word = style.word(law_id, RibbonBank::Negative);
+        let positive_word = style.word(law_id, RibbonBank::Positive);
+        self.vertices.reserve(local.len() * 2);
+        self.indices.reserve((local.len() - 1) * 6);
         for (slot, point) in local.iter().copied().enumerate() {
             let [negative, positive] = ribbon_extrusions(&local, slot, salience);
             self.vertices.extend([
@@ -622,7 +623,7 @@ impl TrailMeshBuilder {
                     extrusion: negative,
                     srgb: color,
                     arc_world: samples[slot].arc_world as f32,
-                    cadence: style.word(law_id, RibbonBank::Negative),
+                    cadence: negative_word,
                     edge_factor: -1.0,
                 },
                 TrailPoint {
@@ -630,17 +631,12 @@ impl TrailMeshBuilder {
                     extrusion: positive,
                     srgb: color,
                     arc_world: samples[slot].arc_world as f32,
-                    cadence: style.word(law_id, RibbonBank::Positive),
+                    cadence: positive_word,
                     edge_factor: 1.0,
                 },
             ]);
         }
-        for slot in 0..local.len() - 1 {
-            let offset = u32::try_from(slot)
-                .expect("trail fragment length fits u32")
-                .checked_mul(2)
-                .expect("trail fragment index fits u32");
-            let a = base + offset;
+        for a in (base..self.vertex_count() - 2).step_by(2) {
             self.indices.extend([a, a + 1, a + 2, a + 1, a + 3, a + 2]);
         }
         if round_caps {
@@ -649,14 +645,14 @@ impl TrailMeshBuilder {
                 ribbon_direction(local[0], local[1], -1.0),
                 color,
                 samples[0].arc_world as f32,
-                style.word(law_id, RibbonBank::Negative),
+                negative_word,
             );
             self.push_round_cap(
                 local[local.len() - 1],
                 ribbon_direction(local[local.len() - 2], local[local.len() - 1], 1.0),
                 color,
                 samples[samples.len() - 1].arc_world as f32,
-                style.word(law_id, RibbonBank::Negative),
+                negative_word,
             );
         }
     }
@@ -669,7 +665,7 @@ impl TrailMeshBuilder {
         arc_world: f32,
         cadence: u32,
     ) {
-        let base = u32::try_from(self.vertices.len()).expect("trail tile vertex count fits u32");
+        let base = self.vertex_count();
         self.vertices.push(TrailPoint {
             local,
             extrusion: [0.0, 0.0],
@@ -695,8 +691,7 @@ impl TrailMeshBuilder {
                 edge_factor: 1.0,
             });
         }
-        for slot in 0..ROUND_CAP_STEPS {
-            let rim = base + 1 + u32::try_from(slot).expect("round-cap subdivision count fits u32");
+        for rim in base + 1..self.vertex_count() - 1 {
             self.indices.extend([base, rim, rim + 1]);
         }
     }
@@ -773,10 +768,6 @@ enum RibbonBank {
 
 impl CadenceStyle {
     const fn word(self, law: u32, bank: RibbonBank) -> u32 {
-        assert!(
-            law <= u32::MAX >> CADENCE_LAW_SHIFT,
-            "cadence law exceeds packed vertex range"
-        );
         assert!(
             self.pattern < 4,
             "trail pattern exceeds packed vertex range"
@@ -861,89 +852,97 @@ enum CadenceDatum {
     },
 }
 
-fn cadence_laws(edges: &[WorldEdge]) -> (Vec<u32>, Vec<CadenceDatum>) {
-    let mut laws = vec![CadenceDatum::Solid];
-    let law_ids = edges
-        .iter()
-        .map(|edge| {
-            let Some(lineage) = edge.lineage else {
-                return 0;
-            };
-            let law = match lineage {
-                CadenceLineage::Stem {
-                    datum_world,
-                    reverse,
-                } => CadenceDatum::Stem {
-                    datum_world,
-                    reverse,
-                    length_world: edge.length_world,
-                },
-                CadenceLineage::Chord {
-                    endpoint_datums_world,
-                } => CadenceDatum::Chord {
-                    endpoint_datums_world,
-                    length_world: edge.length_world,
-                },
-            };
-            laws.push(law);
-            u32::try_from(laws.len() - 1).expect("cadence law count fits u32")
-        })
-        .collect();
-    (law_ids, laws)
+fn cadence_law(laws: &mut Vec<CadenceDatum>, edge: &WorldEdge) -> u32 {
+    let Some(lineage) = edge.lineage else {
+        return 0;
+    };
+    let law = match lineage {
+        CadenceLineage::Stem {
+            datum_world,
+            reverse,
+        } => CadenceDatum::Stem {
+            datum_world,
+            reverse,
+            length_world: edge.length_world,
+        },
+        CadenceLineage::Chord {
+            endpoint_datums_world,
+        } => CadenceDatum::Chord {
+            endpoint_datums_world,
+            length_world: edge.length_world,
+        },
+    };
+    let id = laws.len();
+    assert!(
+        id <= (u32::MAX >> CADENCE_LAW_SHIFT) as usize,
+        "cadence law exceeds packed vertex range"
+    );
+    laws.push(law);
+    id as u32
 }
 
-fn visible_keys(
-    frame: Frame,
-    tiles: &HashMap<TileKey, Arc<TrailTile>>,
-    tile_zoom: u8,
-) -> Vec<TileKey> {
-    let bounds = frame.world_bounds();
-    let scale = f64::from(1_u32 << tile_zoom);
-    let left = (bounds[0] * scale).floor() as i64;
-    let right = (bounds[2] * scale).floor() as i64;
-    let top = (bounds[1] * scale).floor().max(0.0) as i64;
-    let bottom = (bounds[3] * scale).floor().min(scale - 1.0).max(0.0) as i64;
-    let width = right.saturating_sub(left).saturating_add(1);
-    let height = bottom.saturating_sub(top).saturating_add(1);
-    let cells = usize::try_from(width.saturating_mul(height)).unwrap_or(usize::MAX);
-    let mut visible = if cells <= tiles.len().saturating_mul(2).max(64) {
+// Integer coverage is the cache key: a sub-tile pan need not enumerate,
+// sort and retain the same tiles. Both lookup paths include touching edges.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct TileWindow {
+    zoom: u8,
+    left: i64,
+    width: i64,
+    top: i64,
+    bottom: i64,
+}
+
+impl TileWindow {
+    fn cover([west, north, east, south]: [f64; 4], zoom: u8) -> Self {
+        let side = 1_i64 << zoom;
+        let scale = side as f64;
+        let left = (west * scale).ceil() as i64 - 1;
+        let right = (east * scale).floor() as i64;
+        let width = (right - left + 1).min(side);
+        Self {
+            zoom,
+            left: if width == side {
+                0
+            } else {
+                left.rem_euclid(side)
+            },
+            width,
+            top: ((north * scale).ceil() as i64 - 1).max(0),
+            bottom: ((south * scale).floor() as i64).min(side - 1),
+        }
+    }
+
+    fn visible(self, tiles: &HashMap<TileKey, Arc<TrailTile>>) -> Arc<[Arc<TrailTile>]> {
+        let side = 1_i64 << self.zoom;
+        let cells =
+            usize::try_from(self.width * (self.bottom - self.top + 1)).unwrap_or(usize::MAX);
         let mut visible = Vec::new();
-        for raw_y in top..=bottom {
-            for raw_x in left..=right {
-                let key = TileKey {
-                    zoom: tile_zoom,
-                    x: raw_x.rem_euclid(scale as i64) as u32,
-                    y: raw_y as u32,
-                };
-                if tiles.contains_key(&key) {
-                    visible.push(key);
+        if cells <= tiles.len().saturating_mul(2).max(64) {
+            for y in self.top..=self.bottom {
+                for x in self.left..self.left + self.width {
+                    let key = TileKey {
+                        zoom: self.zoom,
+                        x: x.rem_euclid(side) as u32,
+                        y: y as u32,
+                    };
+                    if let Some(tile) = tiles.get(&key) {
+                        visible.push(Arc::clone(tile));
+                    }
+                }
+            }
+        } else {
+            for (key, tile) in tiles {
+                if key.zoom == self.zoom
+                    && (self.top..=self.bottom).contains(&i64::from(key.y))
+                    && (i64::from(key.x) - self.left).rem_euclid(side) < self.width
+                {
+                    visible.push(Arc::clone(tile));
                 }
             }
         }
-        visible
-    } else {
-        tiles
-            .keys()
-            .copied()
-            .filter(|key| key.zoom == tile_zoom && tile_intersects(bounds, *key))
-            .collect()
-    };
-    visible.sort_unstable();
-    visible.dedup();
-    visible
-}
-
-fn tile_intersects(bounds: [f64; 4], key: TileKey) -> bool {
-    let scale = f64::from(1_u32 << key.zoom);
-    let west = f64::from(key.x) / scale;
-    let east = f64::from(key.x + 1) / scale;
-    let north = f64::from(key.y) / scale;
-    let south = f64::from(key.y + 1) / scale;
-    [-1.0, 0.0, 1.0].into_iter().any(|wrap| {
-        let west = west + wrap;
-        let east = east + wrap;
-        west <= bounds[2] && east >= bounds[0] && north <= bounds[3] && south >= bounds[1]
-    })
+        visible.sort_unstable_by_key(|tile| tile.key);
+        visible.into()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1709,7 +1708,7 @@ impl TrailMapGpu {
         self.finish_pending = true;
         self.visible.insert(paint.corpus, visible);
 
-        if !self.views.contains_key(&paint.corpus) {
+        let view = self.views.entry(paint.corpus).or_insert_with(|| {
             let view = GpuView::raise(
                 device,
                 &self.camera_layout,
@@ -1718,12 +1717,8 @@ impl TrailMapGpu {
                 paint,
             );
             self.bytes = self.bytes.saturating_add(view.bytes);
-            let _prior = self.views.insert(paint.corpus, view);
-        }
-        let view = self
-            .views
-            .get_mut(&paint.corpus)
-            .expect("trail corpus view was just established");
+            view
+        });
         let cadence_uploaded = view.refresh_laws(queue, paint, &mut self.law_scratch);
         let opacity_uploaded = view.refresh_opacities(queue, &paint.layers);
         let uniform = Uniform::forge(paint);
@@ -1812,7 +1807,7 @@ impl TrailMapGpu {
         if resize && let Some(retired) = self.comparisons.remove(&paint.corpus) {
             self.bytes = self.bytes.saturating_sub(retired.bytes);
         }
-        if !self.comparisons.contains_key(&paint.corpus) {
+        let comparison = self.comparisons.entry(paint.corpus).or_insert_with(|| {
             let comparison = GpuComparison::raise(
                 device,
                 &self.comparison_layout,
@@ -1821,12 +1816,8 @@ impl TrailMapGpu {
                 value,
             );
             self.bytes = self.bytes.saturating_add(comparison.bytes);
-            let _prior = self.comparisons.insert(paint.corpus, comparison);
-        }
-        let comparison = self
-            .comparisons
-            .get_mut(&paint.corpus)
-            .expect("comparison target was just established");
+            comparison
+        });
         if comparison.value == value {
             return;
         }
@@ -1906,20 +1897,17 @@ impl TrailMapGpu {
             let Some((key, epoch)) = self.order.pop_front() else {
                 break;
             };
-            let Some(resident) = self.tiles.get(&key) else {
+            let Entry::Occupied(resident) = self.tiles.entry(key) else {
                 continue;
             };
-            if resident.touched != epoch {
+            if resident.get().touched != epoch {
                 continue;
             }
             if self.prepared.contains(&key) {
                 self.order.push_back((key, epoch));
                 continue;
             }
-            let resident = self
-                .tiles
-                .remove(&key)
-                .expect("resident trail tile survived candidate inspection");
+            let resident = resident.remove();
             self.bytes = self.bytes.saturating_sub(resident.bytes);
         }
         let dead = self

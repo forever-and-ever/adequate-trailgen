@@ -75,6 +75,10 @@ fn archive_override() -> Option<Supply> {
 }
 
 // Managed projects already have archives under these names, including offline.
+#[expect(
+    clippy::expect_used,
+    reason = "formatting primitive coordinates into a String is infallible"
+)]
 fn region_key(regions: &[GeoBounds]) -> String {
     let mut law = String::from("protomaps-v4:");
     let mut canonical = regions.to_vec();
@@ -94,10 +98,5 @@ fn region_key(regions: &[GeoBounds]) -> String {
         .expect("write region law");
     }
     let digest = Sha256::digest(law.as_bytes());
-    digest[..8]
-        .iter()
-        .fold(String::with_capacity(16), |mut key, byte| {
-            write!(key, "{byte:02x}").expect("write region key");
-            key
-        })
+    trailgen_data::hex_digest(&digest[..8])
 }

@@ -193,7 +193,11 @@ fn tiles_for_bounds(region: &SurveyRegion, z: u8) -> Vec<TerrainTileId> {
         .collect()
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "floored tile offsets are clamped to the zoom grid before conversion"
+)]
 fn tile_at(coord: Coord, z: u8) -> TerrainTileId {
     let n = f64::from(1_u32 << z);
     let x = ((coord.lon + 180.0) / 360.0 * n)
@@ -213,7 +217,10 @@ pub struct TerrainAtlas {
 }
 
 impl ElevationSampler for TerrainAtlas {
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "signed pixel coordinates are floored within the bounded terrain grid"
+    )]
     fn sample(&self, coord: Coord) -> Option<ElevationSample> {
         let id = tile_at(coord, self.zoom);
         let tile = self.tiles.get(&(id.x, id.y))?;

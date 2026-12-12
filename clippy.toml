@@ -1,3 +1,7 @@
+allow-expect-in-tests = true
+allow-unwrap-in-tests = true
+allow-panic-in-tests = true
+
 disallowed-methods = [
   { path = "egui::FontId::monospace", reason = "use a Poolrooms TypeRole or chrome::spatial_font so accessibility scaling precedes layout" },
   { path = "egui::FontId::new", reason = "use a Poolrooms TypeRole or chrome::spatial_font so accessibility scaling precedes layout" },

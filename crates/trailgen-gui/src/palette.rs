@@ -46,7 +46,7 @@ pub const TRAIL_HIGHLIGHT_HUES: [Span; 2] = [Span::new(18.0, 82.0), Span::new(30
 pub struct CycleLaw {
     lightness: Span,
     chroma: Span,
-    hues: &'static [Span],
+    hues: &'static [Span; 2],
     phase: f64,
     seed_lightness: f64,
     seed_chroma: f64,
@@ -57,7 +57,7 @@ impl CycleLaw {
     pub const fn new(
         lightness: Span,
         chroma: Span,
-        hues: &'static [Span],
+        hues: &'static [Span; 2],
         phase: f64,
         seed_lightness: f64,
         seed_chroma: f64,
@@ -76,7 +76,6 @@ impl CycleLaw {
         assert!(self.lightness.low >= 0.0 && self.lightness.high <= 1.0);
         assert!(self.lightness.low <= self.lightness.high);
         assert!(self.chroma.low >= 0.0 && self.chroma.low <= self.chroma.high);
-        assert!(!self.hues.is_empty());
         assert!(
             self.hues
                 .iter()
@@ -209,17 +208,14 @@ struct Swatch {
     lab: [f64; 3],
 }
 
-fn hue_at(arcs: &[Span], phase: f64) -> f64 {
-    let circumference = arcs.iter().map(|arc| arc.high - arc.low).sum::<f64>();
-    let mut distance = phase * circumference;
-    for arc in arcs {
-        let span = arc.high - arc.low;
-        if distance <= span {
-            return arc.low + distance;
-        }
-        distance -= span;
+fn hue_at([first, second]: &[Span; 2], phase: f64) -> f64 {
+    let join = first.high - first.low;
+    let distance = phase * (join + (second.high - second.low));
+    if distance <= join {
+        first.low + distance
+    } else {
+        (second.low + (distance - join)).min(second.high)
     }
-    arcs.last().expect("validated hue domain is nonempty").high
 }
 
 fn radical_inverse(mut value: usize, base: usize) -> f64 {

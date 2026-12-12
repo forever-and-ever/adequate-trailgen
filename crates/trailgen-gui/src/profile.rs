@@ -4,7 +4,7 @@ use crate::{
     map::{TrailSalience, terrain_color, terrain_label},
 };
 use egui::{Color32, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2};
-use trailgen_core::{LineString, Route, Terrain, WalkGraph};
+use trailgen_core::{Route, Terrain, WalkGraph};
 
 const TERRAIN_RIBBON_HEIGHT: f32 = 5.0;
 const TERRAIN_RIBBON_GUTTER: f32 = 4.0;
@@ -64,34 +64,26 @@ pub struct ProfileResponse {
 
 impl ElevationProfile {
     pub fn forge(graph: &WalkGraph, route: &Route) -> Option<Self> {
-        let mut at = route.start;
-        let legs = route
-            .edges
-            .iter()
-            .map(|edge_id| {
-                let edge = &graph.edges[edge_id.0];
-                let line = edge.oriented_geometry(at);
-                at = edge
-                    .traverse(at)
-                    .expect("validated route edge must be traversable");
-                (line, edge.attr.terrain)
-            })
-            .collect::<Vec<_>>();
         Self::from_legs(
-            legs.iter().map(|(line, terrain)| (line, *terrain)),
+            route
+                .steps(graph)
+                .map(|step| (step.points(), step.edge.attr.terrain)),
             route.metrics.distance_m,
         )
     }
 
     pub fn forge_saved(trail: &SavedTrail) -> Option<Self> {
         Self::from_legs(
-            trail.legs.iter().map(|leg| (&leg.geometry, leg.terrain)),
+            trail
+                .legs
+                .iter()
+                .map(|leg| (leg.geometry.points.iter().copied(), leg.terrain)),
             trail.metrics.distance_m,
         )
     }
 
-    fn from_legs<'a>(
-        legs: impl IntoIterator<Item = (&'a LineString, Terrain)>,
+    fn from_legs<I: Iterator<Item = trailgen_core::Coord>>(
+        legs: impl IntoIterator<Item = (I, Terrain)>,
         measured_distance_m: f64,
     ) -> Option<Self> {
         let mut path = Vec::new();
@@ -100,9 +92,10 @@ impl ElevationProfile {
         let mut raw_distance_m = 0.0;
         for (line, terrain) in legs {
             let from_m = raw_distance_m;
-            for (slot, coord) in line.points.iter().copied().enumerate() {
-                if slot > 0 {
-                    raw_distance_m += line.points[slot - 1].haversine_m(coord);
+            let mut previous: Option<trailgen_core::Coord> = None;
+            for coord in line {
+                if let Some(prior) = previous.replace(coord) {
+                    raw_distance_m += prior.haversine_m(coord);
                 }
                 path.push(PathSample {
                     distance_m: raw_distance_m,

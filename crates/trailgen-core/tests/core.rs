@@ -1,3 +1,9 @@
+#![cfg(test)]
+#![expect(
+    unused_crate_dependencies,
+    reason = "the external suite consumes the public engine, not its implementation dependencies"
+)]
+
 use std::io::Cursor;
 
 use protobuf::{Message, MessageField};

@@ -1,12 +1,47 @@
-#!/bin/sh
-set -eu
+#!/usr/bin/env bash
+# The no-argument Foundry proof verifies without rewriting the checkout.
+set -euo pipefail
+cd -- "$(dirname -- "$0")/.."
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-cd "$root"
+mode=${1-source}
+case $mode:$# in
+    source:0|verify:1|check:1|deep:1|fix:1) ;;
+    *) echo 'usage: scripts/check [verify|check|deep|fix]' >&2; exit 2 ;;
+esac
 
-scripts/cells
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo test --locked --workspace --all-targets --all-features
-RUSTDOCFLAGS="${RUSTDOCFLAGS:+$RUSTDOCFLAGS }-D warnings" \
-  cargo doc --locked --workspace --all-features --no-deps
+gate=$(cargo metadata --locked --no-deps --format-version 1 | jq -ec '.metadata["rust-starter"]')
+
+if [[ $mode != fix ]]; then
+    scripts/cells
+    limit=$(jq -e '.source_files.max_lines | select(. > 0)' <<<"$gate")
+    specs=$(jq -er '.source_files | (.include[] | ":(glob)" + .), (.exclude[] | ":(glob,exclude)" + .)' <<<"$gate")
+    paths=()
+    while IFS= read -r spec; do paths+=("$spec"); done <<<"$specs"
+    git ls-files -z --cached --others --exclude-standard -- "${paths[@]}" | {
+        failed=0
+        while IFS= read -r -d '' file; do
+            [[ -f $file ]] || continue
+            lines=$(awk 'END {print NR}' <"$file")
+            if (( lines > limit )); then
+                printf '%s: %d lines (limit %d); split by responsibility\n' "$file" "$lines" "$limit" >&2
+                failed=1
+            fi
+        done
+        exit "$failed"
+    }
+fi
+
+# Pass each vector as argv, including arguments containing whitespace.
+jq -ec --arg mode "$mode" '
+    ((if $mode == "source" or $mode == "verify" then empty else .canonicalize_commands[] end),
+    (if $mode != "fix" then .format_command, .clippy_command, .test_command else empty end),
+    (if $mode == "deep" or $mode == "source" then .doc_command else empty end))
+    | if type == "array" and .[0] == "cargo" and all(.[]; type == "string")
+      then . else error("invalid Cargo command in rust-starter") end
+' <<<"$gate" |
+while IFS= read -r command; do
+    argv=()
+    while IFS= read -r -d '' word; do argv+=("$word"); done < <(jq -j '.[] | ., "\u0000"' <<<"$command")
+    printf '[check] %s\n' "${argv[*]}"
+    "${argv[@]}" </dev/null
+done

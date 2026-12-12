@@ -1,5 +1,13 @@
 //! Provider-agnostic trail graph, scoring, routing, and route I/O.
 
+#![cfg_attr(
+    test,
+    expect(
+        unused_crate_dependencies,
+        reason = "protobuf and tempfile build the external adapter fixtures"
+    )
+)]
+
 pub mod builder;
 pub mod cache;
 pub mod conflate;

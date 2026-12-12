@@ -4,7 +4,9 @@ use crate::{
     application_paths::{ApplicationPaths, ProjectPlace, create_project},
     chrome,
     commands::{self, Context as CommandContext, Edict},
-    configuration::{BASE_PACE_SETTING, Configuration, MAX_BASE_PACE_KMH, MIN_BASE_PACE_KMH},
+    configuration::{
+        BASE_PACE_SETTING, BasePace, Configuration, MAX_BASE_PACE_KMH, MIN_BASE_PACE_KMH,
+    },
     live_area::{self, RegionDraft, RegionDraftEvent, RegionHandles, ResizeEvent},
     map::{self, ENVELOPE},
     map_source,
@@ -92,7 +94,7 @@ impl ProjectSuccession<'_> {
                 offline,
                 session_state_path,
                 config,
-                survey.vector_mut(),
+                &mut survey.vector,
             ),
             Self::Reload(ProjectWorkspace::Trail(_)) | Self::Open => {
                 TrailApp::raise(ctx, root, offline, session_state_path, config)
@@ -328,8 +330,12 @@ impl Workbench {
             && self
                 .configuration
                 .revise(|configuration| {
-                    configuration.set_base_pace(base_pace);
-                    configuration.set_font_scale(font_scale);
+                    if base_pace_changed && let Some(pace) = BasePace::from_control(base_pace) {
+                        configuration.set_base_pace(pace);
+                    }
+                    if font_scale_changed {
+                        configuration.set_font_scale(font_scale);
+                    }
                 })
                 .is_ok()
         {
@@ -356,7 +362,7 @@ impl Workbench {
                 if inherit_survey_vector {
                     let displaced = std::mem::replace(&mut self.mode, WorkbenchMode::Limbo);
                     let WorkbenchMode::Project {
-                        workspace: ProjectWorkspace::Survey(mut survey),
+                        workspace: ProjectWorkspace::Survey(survey),
                         ..
                     } = displaced
                     else {
@@ -365,11 +371,7 @@ impl Workbench {
                     let ProjectWorkspace::Trail(app) = &mut workspace else {
                         unreachable!("survey basemap inheritance missed the trail workbench")
                     };
-                    let vector = survey
-                        .vector
-                        .take()
-                        .expect("survey basemap was surrendered before transition commit");
-                    app.inherit_survey_vector(vector);
+                    app.inherit_survey_vector(survey.vector);
                 }
                 self.mode = WorkbenchMode::Project {
                     workspace,
@@ -472,7 +474,7 @@ impl ProjectWorkspace {
         }
     }
 
-    fn configuration_changed(&mut self, base_pace: crate::configuration::BasePace) {
+    fn configuration_changed(&mut self, base_pace: BasePace) {
         if let Self::Trail(app) = self {
             app.set_base_pace(base_pace);
         }
@@ -495,14 +497,14 @@ impl ProjectWorkspace {
     fn reload_frame(&self) -> ReloadFrame {
         match self {
             Self::Trail(app) => app.reload_frame(),
-            Self::Survey(project) => ReloadFrame::browse(project.viewport),
+            Self::Survey(project) => ReloadFrame::browse(project.session.viewport),
         }
     }
 
     fn restore_reload_frame(&mut self, frame: ReloadFrame) {
         match self {
             Self::Trail(app) => app.restore_reload_frame(frame),
-            Self::Survey(project) => project.viewport = frame.viewport(),
+            Self::Survey(project) => project.session.viewport = frame.viewport(),
         }
     }
 
@@ -549,7 +551,7 @@ impl WorkbenchMode {
         }
     }
 
-    fn configuration_changed(&mut self, base_pace: crate::configuration::BasePace) {
+    fn configuration_changed(&mut self, base_pace: BasePace) {
         match self {
             Self::Project { workspace, .. } => workspace.configuration_changed(base_pace),
             Self::Projects(deck) => {
@@ -573,8 +575,8 @@ struct SurveyWorkbench {
     corpus_status: String,
     offline: bool,
     fault: Option<String>,
-    vector: Option<Basemap>,
-    viewport: Camera,
+    vector: Basemap,
+    session: SurveySession,
     cartography: CartographicClock,
     scale_bar: ScaleBar,
     fit_regions: bool,
@@ -582,11 +584,16 @@ struct SurveyWorkbench {
     area_handles: RegionHandles,
     guide: CommandGuide,
     panels: PanelNavigator,
-    observed_session_state: SessionState,
-    state_scribe: SettledScribe<SessionState>,
+
     water: Surface,
     living_wait: LivingWait,
     map_rect: egui::Rect,
+}
+
+struct SurveySession {
+    viewport: Camera,
+    state: SessionState,
+    scribe: SettledScribe<SessionState>,
 }
 
 impl SurveyWorkbench {
@@ -599,12 +606,13 @@ impl SurveyWorkbench {
         let config = trailgen_data::project_config(&place.root)?;
         let session_state = SessionState::load(&session_state_path, &place.root);
         let fit_regions = session_state.viewport.is_none() && !config.regions.is_empty();
-        let viewport = session_state.viewport.unwrap_or_else(|| {
-            Camera::new(
+        let viewport = match session_state.viewport {
+            Some(camera) => camera,
+            None => Camera::new(
                 map::project_world(Coord::new(-98.5, 39.5)),
-                Zoom::new(4.2).expect("representable survey zoom"),
-            )
-        });
+                Zoom::new(4.2).context("invalid survey zoom")?,
+            ),
+        };
         let vector = Basemap::raise(ctx, map_source::bootstrap(offline)?, TrailSheet, ENVELOPE)?;
         let scribe_path = session_state_path;
         let state_scribe = SettledScribe::spawn(
@@ -626,8 +634,12 @@ impl SurveyWorkbench {
             },
             offline,
             fault: None,
-            vector: Some(vector),
-            viewport,
+            vector,
+            session: SurveySession {
+                viewport,
+                state: session_state,
+                scribe: state_scribe,
+            },
             cartography: CartographicClock::new(viewport),
             scale_bar: ScaleBar::default(),
             fit_regions,
@@ -635,8 +647,7 @@ impl SurveyWorkbench {
             area_handles: RegionHandles::default(),
             guide: CommandGuide::default(),
             panels: PanelNavigator::default(),
-            observed_session_state: session_state,
-            state_scribe,
+
             water: forge_water(),
             living_wait: LivingWait::default(),
             map_rect: egui::Rect::ZERO,
@@ -650,18 +661,6 @@ impl SurveyWorkbench {
             project.strike(ctx, mutation)?;
         }
         Ok(project)
-    }
-
-    const fn vector(&self) -> &Basemap {
-        self.vector
-            .as_ref()
-            .expect("survey basemap escaped before workspace promotion")
-    }
-
-    const fn vector_mut(&mut self) -> &mut Basemap {
-        self.vector
-            .as_mut()
-            .expect("survey basemap escaped before workspace promotion")
     }
 
     fn pulse(
@@ -702,7 +701,7 @@ impl SurveyWorkbench {
         inspector.agitate(&mut self.water);
         let _center = egui::CentralPanel::default().show(ui, |ui| self.arena(ui));
         self.command_guide(ui);
-        self.observe_persistence();
+        self.session.observe();
         action
     }
 
@@ -928,7 +927,7 @@ impl SurveyWorkbench {
                 &self.corpus_status
             } else if self.region_draft.active() {
                 "Drag a rectangle across the map to download its trails. Esc cancels."
-            } else if self.offline && !self.vector().has_presented_tiles() {
+            } else if self.offline && !self.vector.has_presented_tiles() {
                 "Go online once to load the map and download trails."
             } else if self.offline {
                 "The cached map is available offline. Go online to download trails."
@@ -985,7 +984,7 @@ impl SurveyWorkbench {
         crate::witness::anchor(ui, Target::SurveyMap, response.rect);
         self.map_rect = rect;
         if self.fit_regions {
-            self.viewport = map::fit_coords(
+            self.session.viewport = map::fit_coords(
                 self.regions.iter().flat_map(|region| {
                     let bounds = region.bounds;
                     [
@@ -1000,11 +999,15 @@ impl SurveyWorkbench {
         self.water
             .begin(brass_poolrooms::water::Domain::shelf(rect));
         let handles_enabled = self.corpus.is_none() && !self.region_draft.active();
-        let resize_event =
-            self.area_handles
-                .interact(self.viewport, ui, rect, &self.regions, handles_enabled);
+        let resize_event = self.area_handles.interact(
+            self.session.viewport,
+            ui,
+            rect,
+            &self.regions,
+            handles_enabled,
+        );
         if map::navigate_with(
-            &mut self.viewport,
+            &mut self.session.viewport,
             ui,
             &response,
             rect,
@@ -1020,27 +1023,27 @@ impl SurveyWorkbench {
         }
         let event = self
             .region_draft
-            .interact(self.viewport, ui, &response, rect);
+            .interact(self.session.viewport, ui, &response, rect);
         let painter = ui.painter_at(rect);
-        let frame = Frame::new(self.viewport, rect);
-        let cartography = self.cartography.observe(self.viewport, ui.ctx());
-        let basemap = self.vector_mut();
+        let frame = Frame::new(self.session.viewport, rect);
+        let cartography = self.cartography.observe(self.session.viewport, ui.ctx());
+        let basemap = &mut self.vector;
         basemap.survey_with_plan(frame, ui.ctx(), cartography);
         basemap.paint_paper(&painter, frame);
         basemap.paint_base(&painter, frame);
         live_area::paint(
             &painter,
             live_area::Scene {
-                viewport: self.viewport,
+                viewport: self.session.viewport,
                 canvas: rect,
                 regions: &self.regions,
                 names: &self.region_names,
-                preview: self.region_draft.preview(self.viewport, rect),
+                preview: self.region_draft.preview(self.session.viewport, rect),
                 adjustment: self.area_handles.preview(),
                 handles: handles_enabled,
             },
         );
-        self.vector_mut().paint_lettering(&painter, frame);
+        basemap.paint_lettering(&painter, frame);
         self.scale_bar.paint(&painter, frame, ScaleStyle::Light);
         painter.rect_stroke(
             rect.shrink(0.5),
@@ -1051,25 +1054,25 @@ impl SurveyWorkbench {
         match event {
             RegionDraftEvent::None => {}
             RegionDraftEvent::Fault(fault) => self.fault = Some(fault.to_owned()),
-            RegionDraftEvent::Committed(bounds) => {
-                if self.offline {
-                    self.fault = Some("map areas cannot be downloaded while offline".to_owned());
-                } else if let Err(err) = trailgen_data::validate_region(bounds) {
+            RegionDraftEvent::Committed(_) if self.offline => {
+                self.fault = Some("map areas cannot be downloaded while offline".to_owned());
+            }
+            RegionDraftEvent::Committed(bounds) => match SurveyRegion::new(bounds) {
+                Err(err) => {
                     self.fault = Some(format!("{err:#}"));
                     self.region_draft.arm();
-                } else {
-                    let region = SurveyRegion::new(bounds)
-                        .expect("validated bounds must forge a survey region");
-                    if self.regions.iter().any(|known| known.id == region.id) {
-                        self.fault = Some("that map area is already downloaded".to_owned());
-                    } else if let Err(err) = self.strike(ui.ctx(), TrailDataMutation::Add(bounds)) {
+                }
+                Ok(region) if self.regions.iter().any(|known| known.id == region.id) => {
+                    self.fault = Some("that map area is already downloaded".to_owned());
+                }
+                Ok(region) => match self.strike(ui.ctx(), TrailDataMutation::Add(bounds)) {
+                    Ok(()) => self.regions.push(region),
+                    Err(err) => {
                         self.fault = Some(format!("{err:#}"));
                         self.region_draft.arm();
-                    } else {
-                        self.regions.push(region);
                     }
-                }
-            }
+                },
+            },
         }
         self.handle_resize(ui.ctx(), resize_event);
     }
@@ -1137,12 +1140,12 @@ impl SurveyWorkbench {
         state.map = self.map_rect.is_positive().then(|| {
             crate::witness::MapState::forge(
                 self.map_rect,
-                self.viewport.center.xy(),
-                self.viewport.zoom.world_points(),
+                self.session.viewport.center.xy(),
+                self.session.viewport.zoom.world_points(),
                 trailgen_contract::TrailColoring::Class,
-                self.vector().presented_tile_count(),
-                self.vector().painted(),
-                self.vector().archived(),
+                self.vector.presented_tile_count(),
+                self.vector.painted(),
+                self.vector.archived(),
                 0,
                 None,
             )
@@ -1203,40 +1206,25 @@ impl SurveyWorkbench {
         }
     }
 
-    fn snapshot(&self) -> SessionState {
-        let mut session_state = self.observed_session_state.clone();
-        session_state.project.clone_from(&self.root);
-        session_state.viewport = Some(self.viewport);
-        session_state
-    }
-
-    fn observe_persistence(&mut self) {
-        let current = self.snapshot();
-        if current != self.observed_session_state {
-            self.observed_session_state = current;
-            self.state_scribe.mark();
-        }
-    }
-
     fn service_deadline(&self) -> Option<Instant> {
-        self.state_scribe
+        self.session
+            .scribe
             .deadline()
             .into_iter()
-            .chain(self.vector().service_deadline())
+            .chain(self.vector.service_deadline())
             .min()
     }
 
     fn service_deadline_reached(&mut self, now: Instant) -> bool {
-        let mut changed = self.vector_mut().service_deadline_reached(now);
-        if self
-            .state_scribe
+        let mut changed = self.vector.service_deadline_reached(now);
+        let session = &mut self.session;
+        if session
+            .scribe
             .deadline()
             .is_some_and(|deadline| deadline <= now)
         {
-            let session_state = self.observed_session_state.clone();
-            match self.state_scribe.tend(now, || session_state) {
-                Ok(Some(_sequence)) => {}
-                Ok(None) => {}
+            match session.scribe.tend(now, || session.state.clone()) {
+                Ok(_) => {}
                 Err(error) => {
                     self.fault = Some(format!("could not submit workbench state: {error:#}"));
                     changed = true;
@@ -1247,16 +1235,25 @@ impl SurveyWorkbench {
     }
 
     fn absorb_persistence(&mut self) {
-        if let Some(ScribeOutcome::Fault { message, .. }) = self.state_scribe.take_outcome() {
+        if let Some(ScribeOutcome::Fault { message, .. }) = self.session.scribe.take_outcome() {
             self.fault = Some(format!("could not save workbench state: {message}"));
         }
     }
 }
 
-impl Drop for SurveyWorkbench {
+impl SurveySession {
+    fn observe(&mut self) {
+        if self.state.viewport != Some(self.viewport) {
+            self.state.viewport = Some(self.viewport);
+            self.scribe.mark();
+        }
+    }
+}
+
+impl Drop for SurveySession {
     fn drop(&mut self) {
-        let session_state = self.snapshot();
-        if let Err(error) = self.state_scribe.flush(session_state) {
+        self.state.viewport = Some(self.viewport);
+        if let Err(error) = self.scribe.flush(std::mem::take(&mut self.state)) {
             eprintln!("could not save survey workbench state: {error:#}");
         }
     }
@@ -1491,16 +1488,16 @@ impl ProjectDeck {
             .on_disabled_hover_text("Enter a project name and choose a parent folder.");
         crate::witness::anchor(ui, Target::ProjectCreate, create.rect);
         chrome::tension(ui, &create);
-        if chrome::exact_activation(ui, &create)
-            || (ready && name.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
-        {
-            *action = Some(ProjectAction::Create {
-                root: target.expect("enabled project creation has a target"),
-                name: self.new_name.trim().to_owned(),
-            });
-        }
-        if let Some(target) = self.new_project_root() {
-            let _target = chrome::note(ui, format!("NEW FOLDER · {}", target.display()));
+        if let Some(root) = target {
+            let _target = chrome::note(ui, format!("NEW FOLDER · {}", root.display()));
+            if chrome::exact_activation(ui, &create)
+                || (name.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+            {
+                *action = Some(ProjectAction::Create {
+                    root,
+                    name: self.new_name.trim().to_owned(),
+                });
+            }
         }
     }
 

@@ -203,7 +203,6 @@ pub(crate) fn wgs84_to_web_mercator(coord: Coord) -> (f64, f64) {
 }
 
 #[must_use]
-#[allow(clippy::many_single_char_names, clippy::suboptimal_flops)]
 pub fn wgs84_to_utm(coord: Coord, zone: u8, north: bool) -> Option<(f64, f64)> {
     let hemisphere = if north {
         UtmHemisphere::North
@@ -217,7 +216,11 @@ pub fn wgs84_to_utm(coord: Coord, zone: u8, north: bool) -> Option<(f64, f64)> {
 }
 
 #[must_use]
-#[allow(clippy::many_single_char_names, clippy::suboptimal_flops)]
+#[allow(
+    clippy::many_single_char_names,
+    clippy::suboptimal_flops,
+    reason = "retain the notation and term grouping of the transverse Mercator series"
+)]
 pub fn geographic_to_utm(coord: Coord, crs: UtmCrs) -> Option<(f64, f64)> {
     if !coord.lon.is_finite() || !coord.lat.is_finite() {
         return None;
@@ -348,7 +351,11 @@ fn web_mercator_to_wgs84(x_m: f64, y_m: f64, ele: Option<f64>) -> Coord {
     Coord { lon, lat, ele }
 }
 
-#[allow(clippy::many_single_char_names, clippy::suboptimal_flops)]
+#[allow(
+    clippy::many_single_char_names,
+    clippy::suboptimal_flops,
+    reason = "retain the notation and term grouping of the transverse Mercator series"
+)]
 fn utm_to_geographic(easting_m: f64, northing_m: f64, ele: Option<f64>, crs: UtmCrs) -> Coord {
     let x = easting_m - 500_000.0;
     let y = northing_m - crs.false_northing_m();

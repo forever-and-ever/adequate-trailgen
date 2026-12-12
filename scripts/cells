@@ -12,9 +12,10 @@ fail() {
 }
 
 contract=crates/trailgen-contract/src/lib.rs
-if cargo metadata --no-deps --format-version 1 |
-    jq -e '[.packages[].dependencies[].name | select(. == "winit" or . == "egui-winit" or . == "egui-wgpu" or . == "wgpu")] | length > 0' >/dev/null
-then
+metadata=$(cargo metadata --locked --no-deps --format-version 1)
+foreign=$(printf '%s\n' "$metadata" |
+    jq -r '.packages[].dependencies[].name | select(. == "winit" or . == "egui-winit" or . == "egui-wgpu" or . == "wgpu")')
+if [ -n "$foreign" ]; then
     fail 'a workspace member depends directly on a host-owned window or GPU crate'
 fi
 identifier=$(sed -n 's/^pub const PRODUCT_IDENTIFIER: &str = "\([^"]*\)";$/\1/p' "$contract")

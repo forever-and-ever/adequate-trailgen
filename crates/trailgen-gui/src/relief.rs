@@ -69,7 +69,6 @@ pub struct Relief {
     worker: thread::JoinHandle<()>,
 }
 
-#[derive(Clone)]
 struct ReliefVisibility {
     frame: Frame,
     detail: u8,
@@ -225,29 +224,21 @@ impl Relief {
         ) else {
             return;
         };
-        let unchanged = self
+        if let Some(prior) = self
             .visibility
-            .as_ref()
-            .is_some_and(|visibility| visibility.frame == frame && visibility.detail == detail);
-        if !unchanged {
-            let patches = relief_patches(&self.field, detail, frame);
-            let next = ReliefVisibility {
-                frame,
-                detail,
-                patches,
-            };
-            if self
-                .visibility
-                .as_ref()
-                .is_some_and(|visibility| visibility.detail != detail)
-            {
-                self.transition = self.visibility.clone().map(|prior| ReliefTransition {
-                    prior,
-                    begun: Instant::now(),
-                });
-            }
-            self.visibility = Some(next);
+            .take_if(|prior| prior.frame != frame || prior.detail != detail)
+            && prior.detail != detail
+        {
+            self.transition = Some(ReliefTransition {
+                prior,
+                begun: Instant::now(),
+            });
         }
+        let current = self.visibility.get_or_insert_with(|| ReliefVisibility {
+            frame,
+            detail,
+            patches: relief_patches(&self.field, detail, frame),
+        });
         if let Some(transition) = &mut self.transition
             && transition.prior.frame != frame
         {
@@ -265,10 +256,7 @@ impl Relief {
         if maturity.is_some_and(|maturity| maturity >= 1.0) {
             self.transition = None;
         }
-        let current = self
-            .visibility
-            .as_ref()
-            .expect("relief visibility was just established");
+
         let mut patches = Vec::with_capacity(
             current.patches.len()
                 + self

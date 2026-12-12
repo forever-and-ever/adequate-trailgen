@@ -13,12 +13,26 @@ pub const BASE_PACE_SETTING: SettingSpec = SettingSpec::new(
     "Calibrate moving-time estimates in kilometres per hour.",
 );
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(try_from = "f64")]
 pub struct BasePace(f64);
 
 impl Default for BasePace {
     fn default() -> Self {
         Self(DEFAULT_BASE_PACE_KMH)
+    }
+}
+
+impl TryFrom<f64> for BasePace {
+    type Error = String;
+
+    fn try_from(kmh: f64) -> Result<Self, Self::Error> {
+        (MIN_BASE_PACE_KMH..=MAX_BASE_PACE_KMH)
+            .contains(&kmh)
+            .then_some(Self(kmh))
+            .ok_or_else(|| {
+                format!("base_pace_kmh must be between {MIN_BASE_PACE_KMH} and {MAX_BASE_PACE_KMH}")
+            })
     }
 }
 
@@ -29,9 +43,8 @@ impl BasePace {
     }
 
     #[must_use]
-    pub fn forge(kmh: f64) -> Option<Self> {
-        (kmh.is_finite() && (MIN_BASE_PACE_KMH..=MAX_BASE_PACE_KMH).contains(&kmh))
-            .then_some(Self(kmh))
+    pub fn from_control(kmh: f64) -> Option<Self> {
+        Self::try_from((kmh * 10.0).round() / 10.0).ok()
     }
 
     /// Project a population Wood estimate into the user's clock.
@@ -51,14 +64,14 @@ impl BasePace {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Configuration {
-    base_pace_kmh: f64,
+    base_pace_kmh: BasePace,
     font_scale: FontScale,
 }
 
 impl Default for Configuration {
     fn default() -> Self {
         Self {
-            base_pace_kmh: DEFAULT_BASE_PACE_KMH,
+            base_pace_kmh: BasePace::default(),
             font_scale: FontScale::Standard,
         }
     }
@@ -66,8 +79,8 @@ impl Default for Configuration {
 
 impl Configuration {
     #[must_use]
-    pub fn base_pace(&self) -> BasePace {
-        BasePace::forge(self.base_pace_kmh).expect("live configuration must remain valid")
+    pub const fn base_pace(&self) -> BasePace {
+        self.base_pace_kmh
     }
 
     #[must_use]
@@ -75,8 +88,8 @@ impl Configuration {
         self.font_scale
     }
 
-    pub fn set_base_pace(&mut self, kmh: f64) {
-        self.base_pace_kmh = (kmh * 10.0).round() / 10.0;
+    pub const fn set_base_pace(&mut self, pace: BasePace) {
+        self.base_pace_kmh = pace;
     }
 
     pub const fn set_font_scale(&mut self, scale: FontScale) {
@@ -84,15 +97,4 @@ impl Configuration {
     }
 }
 
-impl ConfigurationContract for Configuration {
-    fn validate(&self) -> std::result::Result<(), String> {
-        BasePace::forge(self.base_pace_kmh).map_or_else(
-            || {
-                Err(format!(
-                    "base_pace_kmh must be between {MIN_BASE_PACE_KMH} and {MAX_BASE_PACE_KMH}"
-                ))
-            },
-            |_| Ok(()),
-        )
-    }
-}
+impl ConfigurationContract for Configuration {}

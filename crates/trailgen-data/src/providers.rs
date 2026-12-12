@@ -21,6 +21,14 @@ const TEXAS_LICENSE: &str = "TPWD public trail data; informational use; attribut
 pub struct ProviderId(String);
 
 impl ProviderId {
+    #[expect(
+        clippy::expect_used,
+        reason = "a malformed built-in provider name is a programming error"
+    )]
+    pub(super) fn builtin(id: &'static str) -> Self {
+        Self::new(id).expect("built-in provider ID must satisfy the same law as project IDs")
+    }
+
     pub fn new(raw: impl Into<String>) -> Result<Self> {
         let raw = raw.into();
         ensure!(
@@ -108,7 +116,7 @@ pub trait NetworkProvider {
     fn covers(&self, _bounds: GeoBounds) -> bool {
         true
     }
-    fn acquire(&self, bounds: trailgen_core::source::GeoBounds) -> Result<ProviderPayload>;
+    fn acquire(&self, bounds: GeoBounds) -> Result<ProviderPayload>;
     fn normalize(&self, shards: &[RawShard<'_>]) -> Result<NormalizedNetwork>;
 }
 
@@ -125,7 +133,7 @@ impl Authority {
             Self::Texas => ("texas-state-parks", "Texas State Parks"),
         };
         ProviderDescriptor {
-            id: ProviderId::new(id).expect("static provider id is valid"),
+            id: ProviderId::builtin(id),
             label,
             adapter_revision: 1,
             precedence: 0,
@@ -380,7 +388,7 @@ impl UsgsNationalTrails {
     fn fetch_page(
         &self,
         client: &reqwest::blocking::Client,
-        bounds: trailgen_core::source::GeoBounds,
+        bounds: GeoBounds,
         offset: usize,
     ) -> Result<Value> {
         client
@@ -408,7 +416,7 @@ impl UsgsNationalTrails {
 impl NetworkProvider for UsgsNationalTrails {
     fn descriptor(&self) -> ProviderDescriptor {
         ProviderDescriptor {
-            id: ProviderId::new("usgs-national-trails").expect("static provider id is valid"),
+            id: ProviderId::builtin("usgs-national-trails"),
             label: "USGS National Digital Trails",
             adapter_revision: 1,
             precedence: 20,
@@ -417,7 +425,7 @@ impl NetworkProvider for UsgsNationalTrails {
         }
     }
 
-    fn acquire(&self, bounds: trailgen_core::source::GeoBounds) -> Result<ProviderPayload> {
+    fn acquire(&self, bounds: GeoBounds) -> Result<ProviderPayload> {
         let area = (bounds.east - bounds.west) * (bounds.north - bounds.south);
         ensure!(bounds.is_valid(), "invalid USGS trail-data bounds");
         ensure!(
@@ -493,10 +501,7 @@ impl NetworkProvider for UsgsNationalTrails {
     }
 }
 
-fn usgs_query(
-    bounds: trailgen_core::source::GeoBounds,
-    offset: usize,
-) -> Vec<(&'static str, String)> {
+fn usgs_query(bounds: GeoBounds, offset: usize) -> Vec<(&'static str, String)> {
     vec![
         ("f", "geojson".to_owned()),
         (

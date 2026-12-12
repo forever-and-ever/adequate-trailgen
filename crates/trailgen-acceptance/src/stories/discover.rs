@@ -128,10 +128,7 @@ fn reopen_saved_walk(harness: &Harness<'_>) -> Result<u64> {
         .ok_or_else(|| crate::harness::verdict("the kept trail did not bind to the offline corpus"))
 }
 
-fn exercise_command_guide(
-    story: &mut TrailStory<'_, '_>,
-    artifacts: Option<&std::path::Path>,
-) -> Result<()> {
+fn exercise_command_guide(story: &mut TrailStory<'_, '_>, artifacts: Option<&Path>) -> Result<()> {
     let controls = story.wait(shows::workspace(Workspace::Trail))?;
     verify_application_header(&controls)?;
     let baseline = neutral_capture(story)?;

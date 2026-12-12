@@ -144,14 +144,11 @@ fn round_stroke(points: &[Pos2], closed: bool, stroke: Stroke) -> Vec<Shape> {
         .map(|slot| join_reach(points, slot, closed) > ROUND_JOIN_LIMIT)
         .collect::<Vec<_>>();
     let dangerous_count = dangerous.iter().filter(|dangerous| **dangerous).count();
-    if closed && dangerous_count == 0 {
-        return vec![Shape::closed_line(points.to_vec(), stroke)];
-    }
     let start = if closed {
-        dangerous
-            .iter()
-            .position(|dangerous| *dangerous)
-            .expect("nonempty dangerous-join set")
+        let Some(start) = dangerous.iter().position(|dangerous| *dangerous) else {
+            return vec![Shape::closed_line(points.to_vec(), stroke)];
+        };
+        start
     } else {
         0
     };

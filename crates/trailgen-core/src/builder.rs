@@ -936,19 +936,17 @@ fn cluster_endpoint_snaps(
         .collect::<Vec<_>>();
     let mut endpoint_candidates = candidates
         .iter()
-        .filter(|candidate| candidate.target_endpoint.is_some())
-        .copied()
+        .filter_map(|candidate| {
+            Some((
+                candidate.distance2.to_bits(),
+                candidate.src_endpoint,
+                candidate.target_endpoint?,
+            ))
+        })
         .collect::<Vec<_>>();
-    endpoint_candidates.sort_by_key(|candidate| {
-        (
-            candidate.distance2.to_bits(),
-            candidate.src_endpoint,
-            candidate.target_endpoint,
-        )
-    });
-    for candidate in endpoint_candidates {
-        let target = candidate.target_endpoint.expect("filtered endpoint snap");
-        let a = endpoint_root(&parent, candidate.src_endpoint);
+    endpoint_candidates.sort_unstable();
+    for (_, source, target) in endpoint_candidates {
+        let a = endpoint_root(&parent, source);
         let b = endpoint_root(&parent, target);
         if a == b || !clusters_fit(&members[a], &members[b], primitives, tolerance_m) {
             continue;
@@ -961,8 +959,10 @@ fn cluster_endpoint_snaps(
 
     let mut snaps = Vec::new();
     let mut clustered = vec![false; endpoint_count];
-    for cluster in members.iter().filter(|cluster| cluster.len() > 1) {
-        let canonical = endpoint_medoid(cluster, primitives);
+    for cluster in &members {
+        let Some(canonical) = endpoint_medoid(cluster, primitives) else {
+            continue;
+        };
         let coord = endpoint_coord(primitives, canonical);
         for &endpoint in cluster {
             clustered[endpoint] = true;
@@ -1023,23 +1023,23 @@ fn clusters_fit(a: &[usize], b: &[usize], primitives: &[Primitive], tolerance_m:
     })
 }
 
-fn endpoint_medoid(cluster: &[usize], primitives: &[Primitive]) -> usize {
+fn endpoint_medoid(cluster: &[usize], primitives: &[Primitive]) -> Option<usize> {
+    if cluster.len() < 2 {
+        return None;
+    }
     cluster
         .iter()
         .copied()
-        .min_by(|&lhs, &rhs| {
-            let score = |candidate| {
-                cluster
-                    .iter()
-                    .map(|&other| {
-                        endpoint_coord(primitives, candidate)
-                            .haversine_m(endpoint_coord(primitives, other))
-                    })
-                    .sum::<f64>()
-            };
-            score(lhs).total_cmp(&score(rhs)).then(lhs.cmp(&rhs))
+        .map(|candidate| {
+            let origin = endpoint_coord(primitives, candidate);
+            let score = cluster
+                .iter()
+                .map(|&other| origin.haversine_m(endpoint_coord(primitives, other)))
+                .sum::<f64>();
+            (candidate, score)
         })
-        .expect("endpoint cluster is nonempty")
+        .min_by(|(lhs, a), (rhs, b)| a.total_cmp(b).then(lhs.cmp(rhs)))
+        .map(|(endpoint, _)| endpoint)
 }
 
 fn projected_snap(
