@@ -70,6 +70,13 @@ realm, an edge in Finder but not Manual, or a search projection inconsistent
 with the canonical graph. A lasso and segment edicts intersect the Finder realm;
 they never replace it.
 
+For a loop without repeated edges, Finder rules out starts on dead ends
+and components too short to meet the minimum distance. It peels leaves
+from the undirected Finder network and sums each surviving component's
+edge lengths. That total is an upper bound, not a promise of a route.
+A fresh placement can snap to a viable alternative within 500 m. Changing
+the recipe cannot silently relocate a recorded pin.
+
 ## Routing
 
 Support points bind to ranked lawful edge projections. The durable authority is

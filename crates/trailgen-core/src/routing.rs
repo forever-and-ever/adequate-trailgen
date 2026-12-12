@@ -12,6 +12,65 @@ pub struct WalkRouter {
     forbidden_turns: BTreeSet<(EdgeId, VertexId, EdgeId)>,
 }
 
+/// Upper bound on a non-retracing loop through each vertex. Peeling
+/// dead ends cannot cut a cycle. Each remaining component offers at most
+/// its total edge length; direction, turn bans and edicts can only reduce it.
+fn loop_supply(graph: &WalkGraph, incident: &[Vec<EdgeId>]) -> Vec<f64> {
+    let mut degree: Vec<_> = incident.iter().map(Vec::len).collect();
+    let mut queue: Vec<_> = degree
+        .iter()
+        .enumerate()
+        .filter_map(|(v, &n)| (n == 1).then_some(v))
+        .collect();
+    let neighbor = |edge: EdgeId, v| {
+        let edge = &graph.edges[edge.0];
+        if edge.a.0 == v { edge.b.0 } else { edge.a.0 }
+    };
+    while let Some(v) = queue.pop() {
+        degree[v] = 0;
+        for &id in &incident[v] {
+            let next = neighbor(id, v);
+            if degree[next] != 0 {
+                degree[next] -= 1;
+                if degree[next] == 1 {
+                    queue.push(next);
+                }
+            }
+        }
+    }
+    let mut supply = vec![0.0; incident.len()];
+    let mut seen = vec![false; incident.len()];
+    for seed in 0..incident.len() {
+        if degree[seed] == 0 || seen[seed] {
+            continue;
+        }
+        queue.clear();
+        queue.push(seed);
+        seen[seed] = true;
+        let mut length = 0.0;
+        let mut cursor = 0;
+        while let Some(&v) = queue.get(cursor) {
+            cursor += 1;
+            for &id in &incident[v] {
+                let next = neighbor(id, v);
+                if degree[next] == 0 {
+                    continue;
+                }
+                let edge = &graph.edges[id.0];
+                length = edge.attr.length_m.mul_add(0.5, length); // one half per endpoint
+                if !seen[next] {
+                    queue.push(next);
+                    seen[next] = true;
+                }
+            }
+        }
+        for &v in &queue {
+            supply[v] = length;
+        }
+    }
+    supply
+}
+
 /// A materialized induced graph projection. Keeping its CSR separate prevents
 /// urban degree from taxing Finder at every expansion.
 #[derive(Clone)]
@@ -19,6 +78,7 @@ pub struct WalkRealmIndex {
     allowed: Vec<bool>,
     adjacency: Vec<Vec<EdgeId>>,
     edges: EdgeIndex,
+    loop_supply_m: Vec<f64>,
 }
 
 impl WalkRealmIndex {
@@ -29,22 +89,37 @@ impl WalkRealmIndex {
             graph
                 .edges
                 .iter()
-                .map(|edge| edge.attr.realm.admitted_by_finder())
+                .map(|edge| {
+                    edge.attr.realm.admitted_by_finder()
+                        && RoutingLaw::default().edge_cost(graph, edge.id).is_some()
+                })
                 .collect(),
         )
     }
 
     fn forge(graph: &WalkGraph, allowed: Vec<bool>) -> Self {
         let mut adjacency = vec![Vec::new(); graph.vertices.len()];
-        for (vertex, fanout) in graph.adjacency.iter().enumerate() {
-            adjacency[vertex].extend(fanout.iter().copied().filter(|edge| allowed[edge.0]));
+        for edge in graph.edges.iter().filter(|edge| allowed[edge.id.0]) {
+            adjacency[edge.a.0].push(edge.id);
+            adjacency[edge.b.0].push(edge.id);
         }
-        let edges = EdgeIndex::forge_allowed(graph, &allowed);
+        let loop_supply_m = loop_supply(graph, &adjacency);
+        for (v, fanout) in adjacency.iter_mut().enumerate() {
+            fanout.retain(|id| graph.edges[id.0].traverse(VertexId(v)).is_some());
+        }
         Self {
-            allowed,
+            edges: EdgeIndex::forge_allowed(graph, &allowed),
             adjacency,
-            edges,
+            allowed,
+            loop_supply_m,
         }
+    }
+
+    /// False rules out a loop without repeated edges. True is not a routing verdict.
+    #[must_use]
+    pub fn may_loop(&self, start: VertexId, minimum_m: f64) -> bool {
+        let supply = self.loop_supply_m[start.0];
+        supply > 0.0 && supply + 1.0e-6 >= minimum_m && !self.adjacency[start.0].is_empty()
     }
 
     #[must_use]

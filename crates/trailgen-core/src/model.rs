@@ -1447,6 +1447,9 @@ fn indexed_nearest_edge(
     index: &RTree<EdgeEnvelope>,
     coord: Coord,
 ) -> Option<(EdgeId, f64)> {
+    if index.size() == 0 {
+        return None;
+    }
     for radius_m in std::iter::successors(Some(32.0), |radius| Some(radius * 4.0)).take(11) {
         let latitude_radius = radius_m / 110_540.0;
         let longitude_radius =
@@ -1473,17 +1476,9 @@ fn indexed_nearest_edge(
             return nearest;
         }
     }
-    edges
-        .iter()
-        .map(|edge| (edge.id, edge_distance_m(edge, coord)))
-        .min_by(|left, right| {
-            left.1
-                .total_cmp(&right.1)
-                .then_with(|| {
-                    edge_anchor_rank(&edges[left.0.0]).cmp(&edge_anchor_rank(&edges[right.0.0]))
-                })
-                .then_with(|| left.0.cmp(&right.0))
-        })
+    // The last radius exceeds a half-circumference. Never fall back to
+    // graph edges outside the caller's realm.
+    None
 }
 
 const fn edge_anchor_rank(edge: &Edge) -> (u8, u8, u8) {

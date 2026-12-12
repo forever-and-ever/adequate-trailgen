@@ -7,7 +7,9 @@ use crate::{
     forge,
     gallery::{self, TrailSort},
     lexicon::{ExplainedText, Glosses},
-    library::{Library, SavedTrail, SearchRecipe, TrailId, Trailhead, validate_trail_name},
+    library::{
+        Library, SavedTrail, SearchRecipe, TrailId, Trailhead, TrailheadTarget, validate_trail_name,
+    },
     live_area::{self, RegionDraft, RegionDraftEvent, RegionHandles, ResizeEvent},
     map::{self, Atlas, ENVELOPE, SELECTED_TRAIL_COLOR},
     map_source,
@@ -4452,22 +4454,21 @@ impl TrailApp {
             "Trail network is still preparing.".clone_into(&mut self.status);
             return;
         };
-        let Some(projection) = sinew.finder_index.edges().project(&sinew.graph, requested) else {
-            "No downloaded trail is near that point.".clone_into(&mut self.status);
-            return;
-        };
-        let distance_m = projection.distance_m;
-        if distance_m > TRAILHEAD_SNAP_M {
-            "Move closer to a downloaded trail.".clone_into(&mut self.status);
-            return;
-        }
-        let edge = &sinew.graph.edges[projection.edge.0];
-        let vertex = if projection.progress_m <= edge.attr.length_m * 0.5 {
-            edge.a
-        } else {
-            edge.b
+        let vertex = match self.library.search().bind_trailhead(
+            TrailheadTarget::Place(requested),
+            &sinew.graph,
+            &sinew.finder_index,
+            &self.defaults,
+            TRAILHEAD_SNAP_M,
+        ) {
+            Ok(vertex) => vertex,
+            Err(error) => {
+                self.status = format!("Cannot place trailhead: {error}.");
+                return;
+            }
         };
         let coord = sinew.graph.vertices[vertex.0].coord;
+        let distance_m = requested.haversine_m(coord);
         let Some(trailhead) = Trailhead::forge(coord) else {
             "That trailhead cannot be used.".clone_into(&mut self.status);
             return;
@@ -4880,20 +4881,13 @@ impl TrailApp {
             .as_ref()
             .context("trail network is still preparing")?;
         let recipe = self.library.search();
-        let trailhead = recipe.trailhead.context("place a trailhead on the map")?;
-        let start = sinew
-            .finder_index
-            .edges()
-            .project(&sinew.graph, trailhead.coord())
-            .map(|projection| {
-                let edge = &sinew.graph.edges[projection.edge.0];
-                if projection.progress_m <= edge.attr.length_m * 0.5 {
-                    edge.a
-                } else {
-                    edge.b
-                }
-            })
-            .context("no downloaded trail is near this trailhead")?;
+        let start = recipe.bind_trailhead(
+            TrailheadTarget::Recorded,
+            &sinew.graph,
+            &sinew.finder_index,
+            &self.defaults,
+            TRAILHEAD_SNAP_M,
+        )?;
         let mut params = self.params;
         params.keep = params.keep.max(CANDIDATE_COUNT);
         let warmth = self

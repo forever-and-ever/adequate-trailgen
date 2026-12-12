@@ -9,9 +9,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use trailgen_core::{
-    Access, Coord, Edge, HikingModel, LineString, LoopConstraints, Route, RouteMetrics, RouteShape,
-    RoutingLaw, SupportPoint, Terrain, Trail, TrailMarking, TrailRealization, TrailStanding,
-    WalkGraph, WayKind,
+    Access, Coord, Edge, EdgeProjection, HikingModel, LineString, LoopConstraints, Route,
+    RouteMetrics, RouteShape, RoutingLaw, SupportPoint, Terrain, Trail, TrailMarking,
+    TrailRealization, TrailStanding, VertexId, WalkGraph, WalkRealmIndex, WayKind,
 };
 
 const SCHEMA: u32 = 7;
@@ -243,6 +243,12 @@ impl MeasureRange {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum TrailheadTarget {
+    Place(Coord),
+    Recorded,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchRecipe {
@@ -354,6 +360,63 @@ impl SearchRecipe {
             defaults.max_repeated_edge_fraction
         };
         Ok(constraints)
+    }
+
+    /// A new placement can choose a nearby trail. A recorded pin cannot move
+    /// to another network just because the search recipe changed.
+    pub fn bind_trailhead(
+        &self,
+        target: TrailheadTarget,
+        graph: &WalkGraph,
+        finder: &WalkRealmIndex,
+        defaults: &LoopConstraints,
+        reach_m: f64,
+    ) -> Result<VertexId> {
+        let point = match target {
+            TrailheadTarget::Place(point) => point,
+            TrailheadTarget::Recorded => self
+                .trailhead
+                .context("place a trailhead on the map")?
+                .coord(),
+        };
+        let needs_loop = matches!(self.shape, RouteShape::Loop | RouteShape::FigureEight)
+            && defaults.max_repeated_edge_fraction == 0.0;
+        let endpoints = |hit: &EdgeProjection| {
+            let edge = &graph.edges[hit.edge.0];
+            if hit.progress_m <= edge.attr.length_m * 0.5 {
+                [edge.a, edge.b]
+            } else {
+                [edge.b, edge.a]
+            }
+        };
+        let viable = |v| !needs_loop || finder.may_loop(v, self.distance_m.min);
+        let nearest = finder
+            .edges()
+            .project(graph, point)
+            .filter(|hit| hit.distance_m <= reach_m)
+            .context("move closer to a downloaded trail")?;
+        let start = endpoints(&nearest)[0];
+        if viable(start) {
+            return Ok(start);
+        }
+        if matches!(target, TrailheadTarget::Place(_)) {
+            // On the rare fallback, retain the index's physical ranking
+            // and cap the displacement of the actual pin, not just the edge.
+            for hit in finder.edges().candidates(graph, point, reach_m, usize::MAX) {
+                for v in endpoints(&hit) {
+                    let pin = graph.vertices[v.0].coord;
+                    if viable(v)
+                        && point.haversine_m(pin) <= reach_m
+                        && self.boundary.as_ref().is_none_or(|area| area.contains(pin))
+                    {
+                        return Ok(v);
+                    }
+                }
+            }
+        }
+        anyhow::bail!(
+            "the trailhead is on a fragment that cannot fit this loop; move the pin to a connected trail"
+        )
     }
 }
 
