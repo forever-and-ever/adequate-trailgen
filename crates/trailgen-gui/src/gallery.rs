@@ -5,14 +5,13 @@ use crate::{
     lexicon::Glosses,
     library::SavedTrail,
     map::{
-        candidate_color, frailest_standing, paint_trail_tube_at, trail_mark, trail_standing_badge,
-        trail_standing_color,
+        self, candidate_color, frailest_standing, paint_trail_tube_at, trail_mark,
+        trail_standing_badge, trail_standing_color,
     },
     readout,
 };
 use egui::{Color32, Pos2, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use trailgen_core::{LineString, Route, TrailStanding, WalkGraph, WayKind};
 
 pub const TILE_SIZE: egui::Vec2 = egui::Vec2::new(224.0, 146.0);
@@ -62,7 +61,7 @@ pub fn order_candidates(routes: &[Route], sort: TrailSort) -> Vec<usize> {
 pub fn candidate_tile(
     ui: &mut Ui,
     route: &Route,
-    preview: &CandidatePreview,
+    preview: &TrailPreview,
     pace: BasePace,
     identity: usize,
     active: bool,
@@ -81,40 +80,82 @@ pub fn candidate_tile(
     )
 }
 
-#[derive(Clone)]
-pub struct CandidatePreview {
+pub struct TrailPreview {
+    pub bounds: map::Footprint,
     runs: Vec<PreviewRun>,
     standing: Option<TrailStanding>,
 }
 
-#[derive(Clone)]
 struct PreviewRun {
-    points: Arc<[Pos2]>,
-    mark: crate::map::TrailMark,
+    points: Vec<Pos2>,
+    mark: map::TrailMark,
     stepped: bool,
     datum: f32,
 }
 
-impl CandidatePreview {
-    pub fn forge(graph: &WalkGraph, route: &Route) -> Self {
-        let geometry = route.geometry(graph);
-        let projection = MiniatureProjection::fit(&geometry);
-        let mut drafts = Vec::<PreviewDraft>::new();
+impl TrailPreview {
+    pub fn candidate(graph: &WalkGraph, route: &Route) -> Self {
         let mut at = route.start;
-        let mut datum = 0.0;
-        for edge_id in &route.edges {
-            let edge = &graph.edges[edge_id.0];
-            let points = projection.project(&edge.oriented_geometry(at));
-            let advance = cadence::polyline_length(&points);
+        let legs = route.edges.iter().map(|id| {
+            let edge = &graph.edges[id.0];
+            let reversed = at != edge.a;
+            at = if reversed { edge.a } else { edge.b };
+            let attr = &edge.attr;
             let mark = trail_mark(
-                edge.attr.way_kind,
-                edge.attr.standing,
-                edge.attr.marking,
-                edge.attr.terrain,
-                edge.attr.surface.as_deref(),
+                attr.way_kind,
+                attr.standing,
+                attr.marking,
+                attr.terrain,
+                attr.surface.as_deref(),
             );
-            let stepped = edge.attr.way_kind == WayKind::Steps;
-            if let Some(run) = drafts.last_mut()
+            (
+                &edge.geometry,
+                reversed,
+                mark,
+                attr.way_kind == WayKind::Steps,
+            )
+        });
+        Self::forge(
+            &route.geometry(graph),
+            legs,
+            frailest_standing(route.edges.iter().map(|id| graph.edges[id.0].attr.standing)),
+        )
+    }
+
+    pub fn saved(trail: &SavedTrail) -> Self {
+        let legs = trail.legs.iter().map(|leg| {
+            let mark = trail_mark(
+                leg.way_kind,
+                leg.standing,
+                leg.marking,
+                leg.terrain,
+                leg.surface.as_deref(),
+            );
+            (&leg.geometry, false, mark, leg.way_kind == WayKind::Steps)
+        });
+        Self::forge(
+            &trail.geometry(),
+            legs,
+            frailest_standing(trail.legs.iter().map(|leg| leg.standing)),
+        )
+    }
+
+    fn forge<'a>(
+        geometry: &LineString,
+        legs: impl Iterator<Item = (&'a LineString, bool, map::TrailMark, bool)>,
+        standing: Option<TrailStanding>,
+    ) -> Self {
+        let bounds = map::Footprint::cover(geometry.points.iter().copied());
+        let projection = MiniatureProjection::fit(geometry, bounds);
+        let mut runs = Vec::<PreviewRun>::new();
+        let mut datum = 0.0;
+        for (line, reversed, mark, stepped) in legs {
+            let mut points = projection.project(line);
+            if reversed {
+                points.reverse();
+            }
+            let advance = cadence::polyline_length(&points);
+            if let Some(run) = runs.last_mut()
                 && run.mark == mark
                 && run.stepped == stepped
                 && run
@@ -123,9 +164,9 @@ impl CandidatePreview {
                     .zip(points.first())
                     .is_some_and(|(left, right)| left.distance(*right) <= f32::EPSILON)
             {
-                run.points.extend(points.iter().skip(1).copied());
+                run.points.extend(points.into_iter().skip(1));
             } else {
-                drafts.push(PreviewDraft {
+                runs.push(PreviewRun {
                     points,
                     mark,
                     stepped,
@@ -133,27 +174,14 @@ impl CandidatePreview {
                 });
             }
             datum += advance;
-            at = edge
-                .traverse(at)
-                .expect("candidate edge must remain traversable");
         }
-        let runs = drafts
-            .into_iter()
-            .map(|run| PreviewRun {
-                points: simplify_miniature(&run.points).into(),
-                mark: run.mark,
-                stepped: run.stepped,
-                datum: run.datum,
-            })
-            .collect();
+        for run in &mut runs {
+            run.points = simplify_miniature(&run.points);
+        }
         Self {
+            bounds,
             runs,
-            standing: frailest_standing(
-                route
-                    .edges
-                    .iter()
-                    .map(|edge| graph.edges[edge.0].attr.standing),
-            ),
+            standing,
         }
     }
 
@@ -177,122 +205,25 @@ impl CandidatePreview {
     }
 }
 
-#[derive(Clone)]
-pub struct SavedPreview {
-    runs: Vec<PreviewRun>,
-    standing: Option<TrailStanding>,
-}
-
-impl SavedPreview {
-    pub fn forge(trail: &SavedTrail) -> Self {
-        let geometry = trail.geometry();
-        let projection = MiniatureProjection::fit(&geometry);
-        let mut drafts = Vec::<PreviewDraft>::new();
-        let mut datum = 0.0;
-        for leg in &trail.legs {
-            let points = projection.project(&leg.geometry);
-            let advance = cadence::polyline_length(&points);
-            let mark = trail_mark(
-                leg.way_kind,
-                leg.standing,
-                leg.marking,
-                leg.terrain,
-                leg.surface.as_deref(),
-            );
-            let stepped = leg.way_kind == WayKind::Steps;
-            if let Some(run) = drafts.last_mut()
-                && run.mark == mark
-                && run.stepped == stepped
-                && run
-                    .points
-                    .last()
-                    .zip(points.first())
-                    .is_some_and(|(left, right)| left.distance(*right) <= f32::EPSILON)
-            {
-                run.points.extend(points.iter().skip(1).copied());
-            } else {
-                drafts.push(PreviewDraft {
-                    points,
-                    mark,
-                    stepped,
-                    datum,
-                });
-            }
-            datum += advance;
-        }
-        let runs = drafts
-            .into_iter()
-            .map(|run| PreviewRun {
-                points: simplify_miniature(&run.points).into(),
-                mark: run.mark,
-                stepped: run.stepped,
-                datum: run.datum,
-            })
-            .collect();
-        Self {
-            runs,
-            standing: frailest_standing(trail.legs.iter().map(|leg| leg.standing)),
-        }
-    }
-
-    fn paint(&self, ui: &Ui, rect: Rect) {
-        for run in &self.runs {
-            let points = run
-                .points
-                .iter()
-                .map(|point| rect.min + point.to_vec2())
-                .collect::<Vec<_>>();
-            let _advance = paint_trail_tube_at(
-                ui.painter(),
-                &points,
-                5.4,
-                crate::map::SELECTED_TRAIL_COLOR,
-                run.mark,
-                run.datum,
-                run.stepped,
-            );
-        }
-    }
-}
-
-struct PreviewDraft {
-    points: Vec<Pos2>,
-    mark: crate::map::TrailMark,
-    stepped: bool,
-    datum: f32,
-}
-
 struct MiniatureProjection {
     cos_lat: f64,
+    reference: f64,
     center: [f64; 2],
     scale: f64,
 }
 
 impl MiniatureProjection {
-    fn fit(route: &LineString) -> Self {
+    fn fit(route: &LineString, footprint: map::Footprint) -> Self {
         let mean_lat = route.points.iter().map(|point| point.lat).sum::<f64>()
             / route.points.len().max(1) as f64;
         let cos_lat = mean_lat.to_radians().cos();
-        let bounds = route.points.iter().fold(
-            [
-                f64::INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::NEG_INFINITY,
-            ],
-            |mut bounds, point| {
-                let x = point.lon * cos_lat;
-                bounds[0] = bounds[0].min(x);
-                bounds[1] = bounds[1].min(point.lat);
-                bounds[2] = bounds[2].max(x);
-                bounds[3] = bounds[3].max(point.lat);
-                bounds
-            },
-        );
+        let [low, high] = footprint.corners;
+        let bounds = [low.lon * cos_lat, low.lat, high.lon * cos_lat, high.lat];
         let width = (bounds[2] - bounds[0]).max(1.0e-12);
         let height = (bounds[3] - bounds[1]).max(1.0e-12);
         Self {
             cos_lat,
+            reference: low.lon,
             center: [
                 f64::midpoint(bounds[0], bounds[2]),
                 f64::midpoint(bounds[1], bounds[3]),
@@ -307,7 +238,9 @@ impl MiniatureProjection {
             .map(|point| {
                 MINIATURE_SIZE.to_pos2() * 0.5
                     + vec2(
-                        (point.lon.mul_add(self.cos_lat, -self.center[0]) * self.scale) as f32,
+                        (map::longitude_near(point.lon, self.reference)
+                            .mul_add(self.cos_lat, -self.center[0])
+                            * self.scale) as f32,
                         (-(point.lat - self.center[1]) * self.scale) as f32,
                     )
             })
@@ -359,7 +292,7 @@ fn point_segment_distance(point: Pos2, start: Pos2, end: Pos2) -> f32 {
     point.distance(start + edge * progress)
 }
 
-pub fn saved_preview(ui: &mut Ui, trail: &SavedTrail, preview: &SavedPreview, pace: BasePace) {
+pub fn saved_preview(ui: &mut Ui, trail: &SavedTrail, preview: &TrailPreview, pace: BasePace) {
     let _tile = tile_shell(
         ui,
         trail.name.as_str(),
@@ -367,7 +300,7 @@ pub fn saved_preview(ui: &mut Ui, trail: &SavedTrail, preview: &SavedPreview, pa
         pace,
         preview.standing,
         false,
-        |ui, rect| preview.paint(ui, rect),
+        |ui, rect| preview.paint(ui, rect, map::SELECTED_TRAIL_COLOR),
     );
     Glosses::ROUTE_METRICS.card(ui);
 }

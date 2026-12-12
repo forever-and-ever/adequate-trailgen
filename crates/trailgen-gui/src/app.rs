@@ -402,7 +402,7 @@ enum AreaRowAction {
 }
 
 struct SavedProjection {
-    miniature: gallery::SavedPreview,
+    miniature: gallery::TrailPreview,
     profile: Option<ElevationProfile>,
     overlay: map::RouteOverlay,
 }
@@ -449,7 +449,7 @@ impl SearchEdit {
 impl SavedProjection {
     fn forge(trail: &SavedTrail) -> Self {
         Self {
-            miniature: gallery::SavedPreview::forge(trail),
+            miniature: gallery::TrailPreview::saved(trail),
             profile: ElevationProfile::forge_saved(trail),
             overlay: map::RouteOverlay::saved(trail),
         }
@@ -834,8 +834,9 @@ struct EditorForge {
 }
 
 struct ProjectionForge {
-    command: Sender<(TrailId, SavedTrail)>,
-    events: Receiver<(TrailId, SavedProjection)>,
+    next: usize,
+    command: Sender<SavedTrail>,
+    events: Receiver<(SavedTrail, SavedProjection)>,
     _thread: thread::JoinHandle<()>,
 }
 
@@ -892,14 +893,15 @@ impl EditorForge {
 
 impl ProjectionForge {
     fn spawn(ctx: &egui::Context) -> Result<Self> {
-        let (command, jobs) = bounded::<(TrailId, SavedTrail)>(PROJECTION_EVENT_CAPACITY);
+        let (command, jobs) = bounded::<SavedTrail>(PROJECTION_EVENT_CAPACITY);
         let (publish, events) = bounded(PROJECTION_EVENT_CAPACITY);
         let wake = NativeWake::from_context(ctx);
         let thread = thread::Builder::new()
             .name("saved-trail-projector".to_owned())
             .spawn(move || {
-                while let Ok((id, trail)) = jobs.recv() {
-                    if publish.send((id, SavedProjection::forge(&trail))).is_err() {
+                while let Ok(trail) = jobs.recv() {
+                    let projection = SavedProjection::forge(&trail);
+                    if publish.send((trail, projection)).is_err() {
                         break;
                     }
                     let _woken = wake.request_foreground_repaint();
@@ -907,14 +909,30 @@ impl ProjectionForge {
             })
             .context("spawn saved-trail projector")?;
         Ok(Self {
+            next: 0,
             command,
             events,
             _thread: thread,
         })
     }
 
-    fn strike(&self, id: TrailId, trail: SavedTrail) -> bool {
-        self.command.try_send((id, trail)).is_ok()
+    /// Resume the library walk where backpressure stopped it. Reconciliation
+    /// resets the cursor when entries move; admitted work is keyed by trail.
+    fn fill(
+        &mut self,
+        trails: &[SavedTrail],
+        projections: &mut BTreeMap<TrailId, Option<SavedProjection>>,
+    ) {
+        while let Some(trail) = trails.get(self.next) {
+            if !projections.contains_key(&trail.id) {
+                if self.command.is_full() || self.command.try_send(trail.clone()).is_err() {
+                    break;
+                }
+                let prior = projections.insert(trail.id.clone(), None);
+                debug_assert!(prior.is_none());
+            }
+            self.next += 1;
+        }
     }
 }
 
@@ -3556,8 +3574,8 @@ impl TrailApp {
         self.map_rect = rect;
         self.map_regime = regime;
         self.water.begin(Domain::shelf(rect));
-        self.apply_fit(rect);
         let (legend_claims_pointer, legend_rect) = self.interact_trail_legend(ui, rect);
+        self.apply_fit(rect, legend_rect);
         let pointer = (!legend_claims_pointer)
             .then(|| response.interact_pointer_pos())
             .flatten();
@@ -5471,6 +5489,9 @@ impl TrailApp {
                 self.view = WorkbenchView::Focus(Focus::Saved(id.clone()));
                 self.panel_activation = Some(InspectorPanel::TrailDetails);
                 self.delete_confirmation = None;
+                if matches!(&origin, EditorOrigin::Saved(old) if old == &id) {
+                    self.saved_projections.remove(&id);
+                }
                 self.fit = Fit::Saved(id);
                 self.reconcile_saved_projections();
                 self.inscribe_library();
@@ -5502,8 +5523,7 @@ impl TrailApp {
             return;
         };
         if self.library.remove_trail(&id) {
-            self.saved_projections.remove(&id);
-            self.latched_saved.retain(|latched| latched != &id);
+            self.reconcile_saved_projections();
             self.rename = None;
             self.delete_confirmation = None;
             self.leave_focus();
@@ -5634,11 +5654,12 @@ impl TrailApp {
         }
     }
 
-    fn apply_fit(&mut self, rect: egui::Rect) {
+    fn apply_fit(&mut self, rect: egui::Rect, legend: Option<egui::Rect>) {
         let viewport = match &self.fit {
-            Fit::Graph => self.sinew.as_ref().map(|sinew| {
-                map::fit_coords(sinew.graph.vertices.iter().map(|vertex| vertex.coord), rect)
-            }),
+            Fit::Graph => self
+                .sinew
+                .as_ref()
+                .map(|sinew| map::fit_coords(sinew.atlas.bounds.corners, rect)),
             Fit::Regions => Some(map::fit_coords(
                 self.regions.iter().flat_map(|region| {
                     let bounds = region.bounds;
@@ -5652,16 +5673,13 @@ impl TrailApp {
             Fit::Candidate { identity } => self
                 .candidates
                 .as_ref()
-                .and_then(|run| run.slot(*identity).and_then(|slot| run.routes.get(slot)))
-                .and_then(|route| {
-                    self.sinew
-                        .as_ref()
-                        .map(|sinew| map::fit_coords(route.geometry(&sinew.graph).points, rect))
-                }),
+                .and_then(|run| run.slot(*identity).and_then(|slot| run.previews.get(slot)))
+                .map(|preview| preview.bounds.focus(rect, legend)),
             Fit::Saved(id) => self
-                .library
-                .trail(id)
-                .map(|trail| map::fit_coords(trail.geometry().points, rect)),
+                .saved_projections
+                .get(id)
+                .and_then(Option::as_ref)
+                .map(|projection| projection.miniature.bounds.focus(rect, legend)),
             Fit::Civic(key) => self
                 .civic
                 .area(key)
@@ -5731,20 +5749,9 @@ impl TrailApp {
         self.reconcile_latched_saved();
         self.saved_projections
             .retain(|id, _| self.library.trail(id).is_some());
-        let missing = self
-            .library
-            .trails()
-            .iter()
-            .filter(|trail| !self.saved_projections.contains_key(&trail.id))
-            .cloned()
-            .collect::<Vec<_>>();
-        for trail in missing {
-            let id = trail.id.clone();
-            if self.projection_forge.strike(id.clone(), trail) {
-                let prior = self.saved_projections.insert(id, None);
-                debug_assert!(prior.is_none());
-            }
-        }
+        self.projection_forge.next = 0;
+        self.projection_forge
+            .fill(self.library.trails(), &mut self.saved_projections);
     }
 
     fn reconcile_latched_saved(&mut self) {
@@ -5760,11 +5767,19 @@ impl TrailApp {
     }
 
     fn absorb_saved_projections(&mut self, ctx: &egui::Context, drain: &mut Drain) {
-        while let Some((id, projection)) = drain.receive(&self.projection_forge.events) {
-            if self.library.trail(&id).is_some() {
-                let _pending = self.saved_projections.insert(id, Some(projection));
+        while let Some((trail, projection)) = drain.receive(&self.projection_forge.events) {
+            // Identical geometry can be saved again with updated surface or
+            // standing. Only the snapshot still owned by the library may publish.
+            if self
+                .library
+                .trail(&trail.id)
+                .is_some_and(|live| Arc::ptr_eq(&live.legs, &trail.legs))
+            {
+                let _pending = self.saved_projections.insert(trail.id, Some(projection));
             }
         }
+        self.projection_forge
+            .fill(self.library.trails(), &mut self.saved_projections);
         if !self.projection_forge.events.is_empty() {
             ctx.request_repaint();
         }

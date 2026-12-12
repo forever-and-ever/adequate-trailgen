@@ -949,11 +949,13 @@ fn exercise_calibration(story: &mut TrailStory<'_, '_>) -> Result<()> {
         f64::from(control.center().1),
     ])?;
     let _aimed = story.motion_to(wheel, Motion::default())?.next_frame()?;
-    for _ in 0..12 {
+    // An unrelated repaint is not a receipt for a keyboard detent.
+    for tenth in 51..=62 {
         let _focused = story.click_current(Button::Primary)?.next_frame()?;
-        let _step = story.key(Key::Up)?.next_frame()?;
+        let _step = story
+            .key(Key::Up)?
+            .until(shows::base_pace(f64::from(tenth) / 10.0))?;
     }
-    let _pace = story.wait_within(Duration::from_secs(4), shows::base_pace(BASE_PACE_KMH))?;
     let scale = story.anchor("eternalist.settings.entry/font_scale")?;
     let extra_large = screen_point([f64::from(scale.rect[2]) - 5.0, f64::from(scale.center().1)])?;
     let _aimed = story

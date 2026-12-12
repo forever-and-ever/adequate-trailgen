@@ -26,6 +26,12 @@ Spatial predicates use a prepared index owned by the active corpus. Tile
 annotation, parking adjacency, picking, and viewport selection may query that
 index; they may not scan the graph once per feature, tile, label, or frame.
 
+Focus uses the footprint prepared with the trail preview. Fit the whole
+trail in the clearer of the two rectangles left of and below the current
+legend, choosing the greater zoom. The stored Browse camera stays untouched.
+Saved previews drain through a bounded queue; a full queue postpones a
+preview, never drops it. Only the current geometry snapshot may publish.
+
 GPU geometry is keyed by corpus and detail band. Multiple callbacks must own
 independent camera uniforms, protect the union of the current frame’s resources
 from eviction, and remain bounded by the shared residency ceiling. A new corpus

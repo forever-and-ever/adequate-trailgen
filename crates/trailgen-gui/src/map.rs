@@ -167,6 +167,57 @@ pub fn fit_coords(coords: impl IntoIterator<Item = Coord>, rect: Rect) -> Camera
     Camera::fit(coords.into_iter().map(project_world), rect, ENVELOPE)
 }
 
+/// Express nearby points in one longitude interval, even across the dateline.
+pub fn longitude_near(lon: f64, reference: f64) -> f64 {
+    ((reference - lon) / 360.0).round().mul_add(360.0, lon)
+}
+
+/// Prepared with the corpus or route. Focus need never walk its geometry.
+#[derive(Clone, Copy)]
+pub struct Footprint {
+    pub corners: [Coord; 2],
+}
+
+impl Footprint {
+    pub fn cover(mut coords: impl Iterator<Item = Coord>) -> Self {
+        let first = coords.next().unwrap_or_else(|| Coord::new(0.0, 0.0));
+        let mut low = first;
+        let mut high = first;
+        for point in coords {
+            let lon = longitude_near(point.lon, first.lon);
+            low.lon = low.lon.min(lon);
+            high.lon = high.lon.max(lon);
+            low.lat = low.lat.min(point.lat);
+            high.lat = high.lat.max(point.lat);
+        }
+        Self {
+            corners: [low, high],
+        }
+    }
+
+    /// The top-right legend leaves two maximal clear rectangles. Choose the
+    /// one that shows the trail at greater detail, then translate the camera
+    /// from that smaller frame to the full map.
+    pub fn focus(self, map: Rect, legend: Option<Rect>) -> Camera {
+        let Some(occupied) = legend
+            .map(|area| area.intersect(map))
+            .filter(Rect::is_positive)
+        else {
+            return fit_coords(self.corners, map);
+        };
+        let mut left = map;
+        left.max.x = occupied.left();
+        let mut below = map;
+        below.min.y = occupied.bottom();
+        [left, below]
+            .into_iter()
+            .filter(Rect::is_positive)
+            .map(|clear| fit_coords(self.corners, clear).pan(clear.center() - map.center()))
+            .max_by(|a, b| a.zoom.get().total_cmp(&b.zoom.get()))
+            .unwrap_or_else(|| fit_coords(self.corners, map))
+    }
+}
+
 pub fn navigate_with(
     camera: &mut Camera,
     ui: &egui::Ui,
@@ -194,6 +245,7 @@ pub fn navigate_with(
 }
 
 pub struct Atlas {
+    pub bounds: Footprint,
     classes: Vec<TrailClass>,
     terrains: Vec<Terrain>,
     field: TrailField,
@@ -309,6 +361,7 @@ impl Atlas {
         let sidewalks = TrailField::sidewalks(&sidewalks);
         let crossing_diagnostics = TrailField::crossing_diagnostics(&crossing_diagnostics);
         Self {
+            bounds: Footprint::cover(graph.vertices.iter().map(|vertex| vertex.coord)),
             classes,
             terrains,
             field,

@@ -122,13 +122,22 @@ fn verify_visibility(story: &mut TrailStory<'_, '_>) -> Result<()> {
         .click(Target::SavedVisibility(0))?
         .until(shows::view(View::Edit) & shows::visible_saved(0))?;
     // The semantic frame can reach the journal before X11 exposes its pixels.
-    let _hidden_pixels =
+    let hidden =
         story
             .session()
             .wait_changed_region(&visible, map, 0.000_5, 2, Duration::from_secs(2))?;
     let _relatched = story
         .click(Target::SavedVisibility(0))?
         .until(shows::view(View::Edit) & shows::visible_saved(1))?;
+    let restored =
+        story
+            .session()
+            .wait_changed_region(&hidden, map, 0.000_5, 2, Duration::from_secs(2))?;
+    demand(
+        visible.difference_region(&restored, map, 8)?
+            < visible.difference_region(&hidden, map, 8)?,
+        "the saved trail did not return to the map after latching its eye",
+    )?;
     reveal_inspector_target(story, Target::EditorDiscard)?;
     let browse = story
         .click(Target::EditorDiscard)?

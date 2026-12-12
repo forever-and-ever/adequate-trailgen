@@ -1,4 +1,4 @@
-use crate::{gallery::CandidatePreview, map::RouteOverlay, profile::ElevationProfile};
+use crate::{gallery::TrailPreview, map::RouteOverlay, profile::ElevationProfile};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 use trailgen_core::{
     EdgeId, LoopConstraints, Route, RouteShape, RoutingLaw, Trail, VertexId, WalkGraph,
@@ -8,7 +8,7 @@ pub struct CandidatePortfolio {
     pub routes: Arc<[Route]>,
     pub designs: Arc<[Arc<Trail>]>,
     pub profiles: Arc<[Option<Arc<ElevationProfile>>]>,
-    pub previews: Arc<[Arc<CandidatePreview>]>,
+    pub previews: Arc<[Arc<TrailPreview>]>,
     pub identities: Arc<[usize]>,
     pub overlay: RouteOverlay,
 }
@@ -18,7 +18,7 @@ pub struct CandidateWarmth {
     routes: Arc<[Route]>,
     designs: Arc<[Arc<Trail>]>,
     profiles: Arc<[Option<Arc<ElevationProfile>>]>,
-    previews: Arc<[Arc<CandidatePreview>]>,
+    previews: Arc<[Arc<TrailPreview>]>,
     identities: Arc<[usize]>,
 }
 
@@ -104,7 +104,7 @@ impl CandidatePortfolio {
         let stage = Instant::now();
         let previews = gather(&routes, &cancelled, |route| {
             prior.get(&RouteKey::forge(route)).map_or_else(
-                || Arc::new(CandidatePreview::forge(graph, route)),
+                || Arc::new(TrailPreview::candidate(graph, route)),
                 |slot| Arc::clone(&warmth.previews[*slot]),
             )
         })?;

@@ -233,15 +233,6 @@ pub mod shows {
         })
     }
 
-    pub fn map_scale_at_most(maximum: f64) -> Condition<Observation> {
-        condition(format!("map scale <= {maximum}"), move |state| {
-            state
-                .map
-                .as_ref()
-                .is_some_and(|map| map.world_points <= maximum)
-        })
-    }
-
     pub fn painted() -> Condition<Observation> {
         condition(
             "every visible map layer painted at its resolved detail",

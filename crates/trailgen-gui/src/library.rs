@@ -7,6 +7,7 @@ use std::{
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use trailgen_core::{
     Access, Coord, Edge, EdgeProjection, HikingModel, LineString, LoopConstraints, Route,
@@ -440,10 +441,10 @@ pub struct TrailLeg {
 pub struct SavedTrail {
     pub id: TrailId,
     pub name: String,
-    pub legs: Vec<TrailLeg>,
+    pub legs: Arc<[TrailLeg]>,
     pub metrics: RouteMetrics,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub support_points: Vec<SupportPoint>,
+    #[serde(default, skip_serializing_if = "<[SupportPoint]>::is_empty")]
+    pub support_points: Arc<[SupportPoint]>,
     /// Authored topology is distinct from measured walk morphology: a manual
     /// loop may lawfully retrace a bridge and therefore measure `OutAndBack`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -483,14 +484,15 @@ impl SavedTrail {
                     .expect("validated route edge must be traversable");
                 leg
             })
-            .collect::<Vec<_>>();
+            .collect::<Arc<[_]>>();
         ensure!(!legs.is_empty(), "cannot save an empty candidate");
         Ok(Self {
             id: trail_id(&legs),
             name: route.name.clone(),
             legs,
             metrics: route.metrics.clone(),
-            support_points: trail.map_or_else(Vec::new, |trail| trail.support_points.clone()),
+            support_points: trail
+                .map_or_else(Arc::default, |trail| trail.support_points.as_slice().into()),
             design_shape: trail.map(|trail| trail.shape),
             routing: trail.map_or_else(RoutingLaw::default, |trail| trail.routing),
         })
@@ -499,7 +501,7 @@ impl SavedTrail {
     pub fn design(&self) -> Option<Trail> {
         Trail::forge(
             self.design_shape.unwrap_or(self.metrics.shape),
-            self.support_points.clone(),
+            self.support_points.to_vec(),
             self.routing,
         )
         .ok()
@@ -507,7 +509,7 @@ impl SavedTrail {
 
     pub fn geometry(&self) -> LineString {
         let mut points = Vec::new();
-        for leg in &self.legs {
+        for leg in self.legs.iter() {
             points.extend(
                 leg.geometry
                     .points
@@ -747,7 +749,7 @@ impl Library {
                 .all(|value| value.is_finite() && value >= 0.0),
                 "saved trail contains invalid measurements"
             );
-            for leg in &trail.legs {
+            for leg in trail.legs.iter() {
                 ensure!(
                     leg.geometry.points.len() >= 2
                         && leg.geometry.points.iter().all(|point| {
@@ -762,7 +764,7 @@ impl Library {
             if !trail.support_points.is_empty() {
                 Trail::forge(
                     trail.design_shape.unwrap_or(trail.metrics.shape),
-                    trail.support_points.clone(),
+                    trail.support_points.to_vec(),
                     trail.routing,
                 )
                 .map_err(anyhow::Error::from)?;

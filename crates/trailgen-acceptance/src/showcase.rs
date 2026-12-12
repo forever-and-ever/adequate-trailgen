@@ -237,17 +237,9 @@ fn perform<O: StoryObserver>(story: &mut TrailStory<'_, '_, O>) -> Result<()> {
         TargetClass::LibraryTrail,
         "the Library lost the kept loop",
     )?;
-    let reopened = story
+    let _reopened = story
         .click_anchor(&kept)?
-        .until(shows::view(View::FocusSaved) & shows::profile_visible() & shows::painted())?
-        .into_value();
-    // Step back from the fitted loop so its north-east leg clears the legend
-    // (jira bug/focus-fit-ignores-legend).
-    let center = story.anchor(Target::Map)?.center();
-    let scale = map_state(&reopened)?.world_points;
-    let _stepped = story
-        .wheel(center, 1, Wheel::default())?
-        .until(shows::map_scale_at_most(scale / 1.2) & shows::painted())?;
+        .until(shows::view(View::FocusSaved) & shows::profile_visible() & shows::painted())?;
     expose(story, &ArtifactStem::new("kept")?)?;
     story.hold(Duration::from_secs(3))
 }
