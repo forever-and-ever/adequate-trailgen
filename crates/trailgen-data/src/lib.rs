@@ -1,5 +1,6 @@
 //! Shared trail-source acquisition, sequestration, and graph indexing.
 
+pub mod persistence;
 mod providers;
 mod terrain;
 
@@ -11,6 +12,7 @@ pub use providers::{
 pub use terrain::{TerrainTileId, TopographicTile};
 
 use anyhow::{Context as _, Result, ensure};
+use persistence::replace as write_atomic;
 use reqwest::blocking::Response;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -19,8 +21,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap},
     env,
     fmt::Write as _,
-    fs::{self, File, OpenOptions},
-    io::{Read as _, Write as _},
+    fs,
+    io::Read as _,
     path::{Path, PathBuf},
     str::FromStr,
     time::Duration,
@@ -2751,75 +2753,6 @@ fn read_bounded(mut response: Response, limit: u64, label: &str) -> Result<Vec<u
 
 fn write_json_atomic(path: impl AsRef<Path>, value: &impl Serialize) -> Result<()> {
     write_atomic(path.as_ref(), serde_json::to_vec_pretty(value)?.as_slice())
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("artifact path has no parent")?;
-    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    let mut staging = Staging::raise(path)?;
-    staging
-        .file_mut()?
-        .write_all(bytes)
-        .with_context(|| format!("write {}", staging.path.display()))?;
-    staging
-        .file_mut()?
-        .sync_all()
-        .with_context(|| format!("flush {}", staging.path.display()))?;
-    staging.commit(path)
-}
-
-struct Staging {
-    path: PathBuf,
-    file: Option<File>,
-}
-
-impl Staging {
-    fn raise(target: &Path) -> Result<Self> {
-        let extension = target
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or("");
-        for nonce in 0..64 {
-            let path = target.with_extension(format!(
-                "{extension}.{}.{}.partial",
-                std::process::id(),
-                nonce
-            ));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => {
-                    return Ok(Self {
-                        path,
-                        file: Some(file),
-                    });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(err) => {
-                    return Err(err)
-                        .with_context(|| format!("raise staging file {}", path.display()));
-                }
-            }
-        }
-        anyhow::bail!("staging namespace exhausted beside {}", target.display())
-    }
-
-    fn file_mut(&mut self) -> Result<&mut File> {
-        self.file.as_mut().context("staging file already sealed")
-    }
-
-    fn commit(mut self, target: &Path) -> Result<()> {
-        drop(self.file.take());
-        fs::rename(&self.path, target).with_context(|| format!("commit {}", target.display()))?;
-        self.path.clear();
-        Ok(())
-    }
-}
-
-impl Drop for Staging {
-    fn drop(&mut self) {
-        if !self.path.as_os_str().is_empty() {
-            let _partial = fs::remove_file(&self.path);
-        }
-    }
 }
 
 #[cfg(test)]

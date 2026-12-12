@@ -30,7 +30,7 @@ mod map;
 mod map_source;
 mod palette;
 mod parking;
-mod persistence;
+use trailgen_data::persistence;
 mod portfolio;
 mod profile;
 mod project;

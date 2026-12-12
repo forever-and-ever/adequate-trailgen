@@ -26,13 +26,15 @@ rfd.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
 toml.workspace = true
 tracing.workspace = true
 trailgen-core.workspace = true
 trailgen-contract.workspace = true
 trailgen-data.workspace = true
 zstd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

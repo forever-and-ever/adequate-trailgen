@@ -6,7 +6,6 @@ use anyhow::{Context as _, Result, bail};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use eternalist_apps::NativeWake;
 use std::{
-    io::Write as _,
     path::{Path, PathBuf},
     thread,
 };
@@ -96,23 +95,7 @@ fn write_saved_gpx(trail: &SavedTrail, destination: &Path) -> Result<()> {
             activity_type: Some("hiking".to_owned()),
         },
     );
-    let parent = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("prepare export beside {}", destination.display()))?;
-    temporary
-        .write_all(route_file_to_gpx(&route).as_bytes())
-        .with_context(|| format!("write {}", destination.display()))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .with_context(|| format!("sync {}", destination.display()))?;
-    let _file = temporary
-        .persist(destination)
-        .with_context(|| format!("replace {}", destination.display()))?;
-    Ok(())
+    crate::persistence::export(destination, route_file_to_gpx(&route).as_bytes())
 }
 
 pub struct ExportJob {
