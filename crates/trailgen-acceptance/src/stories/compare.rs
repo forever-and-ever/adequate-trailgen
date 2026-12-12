@@ -20,7 +20,11 @@ pub fn run(harness: &Harness<'_>) -> Result<()> {
     let mut story = harness.story(&app, RunClass::Performance)?;
     let frames = app.frames()?;
 
-    let _ready = story.wait_within(Duration::from_secs(15), shows::map())?;
+    let _ready = story.wait_within(
+        Duration::from_secs(15),
+        shows::workspace(crate::observation::Workspace::Trail) & shows::map(),
+    )?;
+    crate::interactions::reveal_inspector_target(&mut story, Target::TrailheadPlacement)?;
     let frame = story.frame()?;
     let trailhead = map_pixel(&frame, [-105.0, 40.0])?;
     let _armed = story.click(Target::TrailheadPlacement)?.next_frame()?;
@@ -141,7 +145,8 @@ fn choose_and_save(story: &mut TrailStory<'_, '_>) -> Result<()> {
         Duration::from_secs(30),
         shows::view(View::Browse)
             & shows::candidates_at_least(1)
-            & shows::search(SearchPhase::Idle),
+            & shows::search(SearchPhase::Idle)
+            & !shows::revision(),
     )?;
     let candidate = first_anchor(
         &final_results,
@@ -151,6 +156,7 @@ fn choose_and_save(story: &mut TrailStory<'_, '_>) -> Result<()> {
     let _focused = story
         .click_anchor(&candidate)?
         .until(shows::view(View::FocusCandidate))?;
+    crate::interactions::reveal_inspector_target(story, Target::FocusSave)?;
     let _saved = story
         .click(Target::FocusSave)?
         .within(durable_budget())
@@ -222,7 +228,7 @@ fn revise_and_stop(story: &mut TrailStory<'_, '_>) -> Result<()> {
         .until(shows::revision())?;
     let _revised = story.wait_within(
         Duration::from_secs(30),
-        shows::candidates_at_least(1) & shows::search(SearchPhase::Idle),
+        shows::candidates_at_least(1) & shows::search(SearchPhase::Idle) & !shows::revision(),
     )?;
 
     let require = map_pixel(&story.frame()?, [-104.997, 40.0])?;
@@ -240,14 +246,20 @@ fn revise_and_stop(story: &mut TrailStory<'_, '_>) -> Result<()> {
         shows::candidates_at_least(1) & shows::search(SearchPhase::Running),
     )?;
     let retained = striking.state.candidates;
+    // Stop is below the fold at some font scales. Escape owns the same
+    // command without a scroll during a running search.
     let stopped = story
-        .click(Target::Stop)?
+        .key(Key::Escape)?
         .within(
             ReactionBudget::performance(Duration::from_millis(500))
                 .through_surface_present()
                 .timeout(Duration::from_secs(8)),
         )
-        .until(shows::candidates_at_least(retained) & shows::search(SearchPhase::Idle))?
+        .until(
+            shows::candidates_at_least(retained)
+                & shows::search(SearchPhase::Idle)
+                & !shows::revision(),
+        )?
         .into_value();
 
     let forbid = map_pixel(&stopped, [-105.0, 40.003])?;

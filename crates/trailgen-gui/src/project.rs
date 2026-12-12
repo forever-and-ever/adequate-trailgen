@@ -345,14 +345,11 @@ impl Drop for SearchHandle {
 }
 
 struct ForgeMonitor<'a> {
-    serial: u64,
+    request: &'a SearchRequest,
     graph: &'a WalkGraph,
-    halt: Arc<AtomicBool>,
-    events: Sender<SearchEvent>,
-    wake: NativeWake,
-    routing: trailgen_core::RoutingLaw,
-    manual_defaults: LoopConstraints,
-    warmth: CandidateWarmth,
+    halt: &'a AtomicBool,
+    events: &'a Sender<SearchEvent>,
+    wake: &'a NativeWake,
     started: Instant,
     previewed: Cell<bool>,
 }
@@ -364,14 +361,16 @@ impl SearchMonitor for ForgeMonitor<'_> {
 
     fn report(&self, progress: SearchProgress) {
         let _event = self.events.send(SearchEvent::Progress {
-            serial: self.serial,
+            serial: self.request.serial,
             progress,
         });
         let _woken = self.wake.request_foreground_repaint();
     }
 
     fn preview(&self, routes: &[Route]) {
-        if self.previewed.get() || self.cancelled() {
+        // An eager result fills an empty shelf. A revision must not evict a
+        // whole portfolio for a single provisional trail that Stop might freeze.
+        if !self.request.warmth.routes().is_empty() || self.previewed.get() || self.cancelled() {
             return;
         }
         let routes = routes
@@ -386,19 +385,19 @@ impl SearchMonitor for ForgeMonitor<'_> {
         let Some(portfolio) = CandidatePortfolio::forge(
             self.graph,
             routes,
-            self.routing,
-            &self.manual_defaults,
-            &self.warmth,
+            self.request.params.routing,
+            &self.request.manual_defaults,
+            &self.request.warmth,
             || self.cancelled(),
         ) else {
             return;
         };
         self.previewed.set(true);
         let _published = publish(
-            &self.events,
-            &self.wake,
+            self.events,
+            self.wake,
             SearchEvent::Preview {
-                serial: self.serial,
+                serial: self.request.serial,
                 portfolio: Box::new(portfolio),
                 elapsed: self.started.elapsed(),
             },
@@ -464,14 +463,11 @@ fn forge_search(
     let SearchJob { request, halt } = job;
     let started = Instant::now();
     let monitor = ForgeMonitor {
-        serial: request.serial,
+        request: &request,
         graph,
-        halt,
-        events: events.clone(),
-        wake: wake.clone(),
-        routing: request.params.routing,
-        manual_defaults: request.manual_defaults.clone(),
-        warmth: request.warmth.clone(),
+        halt: &halt,
+        events,
+        wake,
         started,
         previewed: Cell::new(false),
     };

@@ -4924,27 +4924,29 @@ impl TrailApp {
     fn absorb_events(&mut self, ctx: &egui::Context, drain: &mut Drain) {
         let events = self.take_search_events(ctx, drain);
         for event in events {
+            let active = self.forge_phase.serial();
+            // Stop fences publication immediately. A Found already queued by
+            // the worker still settles its serial, but cannot resurrect Clear
+            // or replace the portfolio the user stopped on.
+            let publish = match self.forge_phase {
+                ForgePhase::Striking { stopping: true, .. } => None,
+                _ => active,
+            };
             match event {
-                SearchEvent::Progress { serial, progress }
-                    if self.forge_phase.serial() == Some(serial) =>
-                {
+                SearchEvent::Progress { serial, progress } if publish == Some(serial) => {
                     if let ForgePhase::Striking {
-                        progress: current,
-                        stopping,
-                        ..
+                        progress: current, ..
                     } = &mut self.forge_phase
                     {
                         *current = progress;
-                        if !*stopping {
-                            self.status = search_progress_text(progress);
-                        }
+                        self.status = search_progress_text(progress);
                     }
                 }
                 SearchEvent::Preview {
                     serial,
                     portfolio,
                     elapsed,
-                } if self.forge_phase.serial() == Some(serial) => {
+                } if publish == Some(serial) => {
                     let count = portfolio.routes.len();
                     self.results_open = true;
                     self.candidates = Some(*portfolio);
@@ -4959,7 +4961,7 @@ impl TrailApp {
                     serial,
                     portfolio,
                     elapsed,
-                } if self.forge_phase.serial() == Some(serial) => {
+                } if publish == Some(serial) => {
                     self.forge_phase = ForgePhase::Idle;
                     let count = portfolio.routes.len();
                     self.results_open = true;
@@ -4976,29 +4978,25 @@ impl TrailApp {
                     serial,
                     count,
                     elapsed,
-                } if self.forge_phase.serial() == Some(serial) => {
-                    if let ForgePhase::Striking {
-                        progress, stopping, ..
-                    } = &mut self.forge_phase
-                    {
+                } if publish == Some(serial) => {
+                    if let ForgePhase::Striking { progress, .. } = &mut self.forge_phase {
                         *progress = SearchProgress {
                             stage: SearchStage::Ranking,
                             explored: count,
                             limit: count,
                             candidates: count,
                         };
-                        if !*stopping {
-                            self.status = format!(
-                                "Found {count} trail(s) in {}. Preparing display…",
-                                duration(elapsed)
-                            );
-                        }
+                        self.status = format!(
+                            "Found {count} trail(s) in {}. Preparing display…",
+                            duration(elapsed)
+                        );
                     }
                     ctx.request_repaint();
                 }
                 SearchEvent::Stopped { serial, elapsed }
-                    if self.forge_phase.serial() == Some(serial) =>
-                {
+                | SearchEvent::Found {
+                    serial, elapsed, ..
+                } if active == Some(serial) => {
                     self.forge_phase = ForgePhase::Idle;
                     self.status = format!(
                         "Search stopped after {}. Previous results are unchanged.",

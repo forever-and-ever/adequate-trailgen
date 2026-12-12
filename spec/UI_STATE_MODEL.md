@@ -287,9 +287,11 @@ discarded, because installing a successor graph may not evict authored work.
   generation atomically replaces them.
 - The Results shelf is dormant until a valid Find Trails action launches a search.
   Clearing Results or replacing the trail corpus makes it dormant again.
-- A new search may keep the previous portfolio visible.
+- An eager preview fills an empty portfolio. A warmed revision retains its
+  previous portfolio until a complete replacement is ready.
 - Only events matching the active serial may publish.
-- Stopping preserves the previous portfolio.
+- Stopping freezes the visible portfolio. Even a result queued before Stop
+  cannot replace it or repopulate a shelf cleared by the user.
 - Parameter or segment-edict changes schedule a warmed replacement search.
 - Segment edicts own one bounded undo log; undo and redo are routed to the
   editor only while Edit owns the workbench.
